@@ -208,4 +208,56 @@ func TestArchiveSafetyRejections(t *testing.T) {
 			t.Fatalf("expected 0 extracted files when entry cap exceeded, got %d", len(created))
 		}
 	})
+
+	t.Run("zip NTFS ADS colon segment foo/bar:ads refused", func(t *testing.T) {
+		tmp := t.TempDir()
+		zpath := filepath.Join(tmp, "ads.zip")
+		writeZip(t, zpath, []struct {
+			name string
+			mode os.FileMode
+			body []byte
+		}{
+			{name: "foo/bar:ads", mode: 0o755, body: []byte("ads")},
+		})
+		_, err := Extract(zpath, filepath.Join(tmp, "out"), AssetFormatZip, "bar", 1<<20)
+		if !errors.Is(err, ErrUnsafeArchivePath) {
+			t.Fatalf("got err=%v, want ErrUnsafeArchivePath", err)
+		}
+	})
+
+	t.Run("tar NTFS ADS colon segment foo/bar:ads refused", func(t *testing.T) {
+		tmp := t.TempDir()
+		tpath := filepath.Join(tmp, "ads.tar.gz")
+		body := []byte("ads")
+		writeTarGz(t, tpath, []struct {
+			hdr  *tar.Header
+			body []byte
+		}{
+			{
+				hdr:  &tar.Header{Name: "foo/bar:ads", Mode: 0o755, Size: int64(len(body)), Typeflag: tar.TypeReg},
+				body: body,
+			},
+		})
+		_, err := Extract(tpath, filepath.Join(tmp, "out"), AssetFormatTarGz, "bar", 1<<20)
+		if !errors.Is(err, ErrUnsafeArchivePath) {
+			t.Fatalf("got err=%v, want ErrUnsafeArchivePath", err)
+		}
+	})
+
+	t.Run("tar symlink targeting colon ADS path refused", func(t *testing.T) {
+		tmp := t.TempDir()
+		tpath := filepath.Join(tmp, "ads-sym.tar.gz")
+		writeTarGz(t, tpath, []struct {
+			hdr  *tar.Header
+			body []byte
+		}{
+			{
+				hdr: &tar.Header{Name: "bin/link", Typeflag: tar.TypeSymlink, Linkname: "foo/bar:ads"},
+			},
+		})
+		_, err := Extract(tpath, filepath.Join(tmp, "out"), AssetFormatTarGz, "app", 1<<20)
+		if !errors.Is(err, ErrUnsafeArchivePath) {
+			t.Fatalf("got err=%v, want ErrUnsafeArchivePath", err)
+		}
+	})
 }

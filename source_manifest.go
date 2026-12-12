@@ -41,8 +41,9 @@ type Manifest struct {
 // ManifestSource fetches release metadata from an HTTPS JSON manifest with ETag
 // support and optional per-request headers (e.g. Bearer tokens via HeaderFunc).
 type ManifestSource struct {
-	cfg    ManifestConfig
-	client *http.Client
+	cfg            ManifestConfig
+	client         *http.Client
+	downloadClient *http.Client
 }
 
 // NewManifestSource constructs a zero-dependency ManifestSource.
@@ -55,8 +56,9 @@ func NewManifestSource(cfg ManifestConfig) (*ManifestSource, error) {
 		return nil, err
 	}
 	return &ManifestSource{
-		cfg:    cfg,
-		client: safeHTTPClient(cfg.HTTPClient, cfg.AllowInsecureHTTP),
+		cfg:            cfg,
+		client:         safeHTTPClient(cfg.HTTPClient, cfg.AllowInsecureHTTP),
+		downloadClient: safeDownloadClient(cfg.HTTPClient, cfg.AllowInsecureHTTP),
 	}, nil
 }
 
@@ -66,7 +68,7 @@ func (s *ManifestSource) Latest(ctx context.Context, req CheckRequest) (*Release
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.client.Do(httpReq)
+	resp, err := s.downloadClient.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("fetching manifest: %w", err)
 	}
@@ -181,7 +183,7 @@ func (s *ManifestSource) Open(ctx context.Context, asset Asset) (io.ReadCloser, 
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.client.Do(httpReq)
+	resp, err := s.downloadClient.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("downloading %s: %w", asset.Name, err)
 	}

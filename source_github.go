@@ -12,7 +12,10 @@ import (
 	"time"
 )
 
-const defaultGitHubAPIBase = "https://api.github.com"
+const (
+	defaultGitHubAPIBase = "https://api.github.com"
+	maxGitHubListPages   = 10
+)
 
 // GitHubConfig configures GitHubSource.
 type GitHubConfig struct {
@@ -28,9 +31,11 @@ type GitHubConfig struct {
 
 // GitHubSource fetches releases and assets from the GitHub Releases API using net/http.
 type GitHubSource struct {
-	cfg    GitHubConfig
-	base   string
-	client *http.Client
+	cfg            GitHubConfig
+	base           string
+	baseURL        *url.URL
+	client         *http.Client
+	downloadClient *http.Client
 }
 
 // NewGitHubSource constructs a zero-dependency GitHub Releases Source.
@@ -44,13 +49,16 @@ func NewGitHubSource(cfg GitHubConfig) (*GitHubSource, error) {
 	if base == "" {
 		base = defaultGitHubAPIBase
 	}
-	if _, err := validateURL(base, cfg.AllowInsecureHTTP); err != nil {
+	baseURL, err := validateURL(base, cfg.AllowInsecureHTTP)
+	if err != nil {
 		return nil, err
 	}
 	return &GitHubSource{
-		cfg:    cfg,
-		base:   base,
-		client: safeHTTPClient(cfg.HTTPClient, cfg.AllowInsecureHTTP),
+		cfg:            cfg,
+		base:           base,
+		baseURL:        baseURL,
+		client:         safeHTTPClient(cfg.HTTPClient, cfg.AllowInsecureHTTP),
+		downloadClient: safeDownloadClient(cfg.HTTPClient, cfg.AllowInsecureHTTP),
 	}, nil
 }
 
@@ -150,60 +158,138 @@ func (s *GitHubSource) fetchSingleReleaseStatus(ctx context.Context, endpoint, e
 }
 
 func (s *GitHubSource) fetchFromList(ctx context.Context, req CheckRequest) (*Release, error) {
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/releases?per_page=30",
+	nextURL := fmt.Sprintf("%s/repos/%s/%s/releases?per_page=30",
 		s.base, url.PathEscape(s.cfg.Owner), url.PathEscape(s.cfg.Repo))
-	httpReq, err := s.newRequest(ctx, endpoint, req.ETag, "application/vnd.github+json")
-	if err != nil {
-		return nil, err
-	}
-	resp, err := s.client.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("listing GitHub releases: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode == http.StatusNotModified {
-		return &Release{
-			NotModified: true,
-			ETag:        resp.Header.Get("ETag"),
-		}, nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("github api %s returned status %d", endpoint, resp.StatusCode)
-	}
-
-	body, err := readBounded(resp.Body, defaultMaxMetadataSize)
-	if err != nil {
-		return nil, fmt.Errorf("reading GitHub releases list: %w", err)
-	}
-	var list []ghRelease
-	if err := json.Unmarshal(body, &list); err != nil {
-		return nil, fmt.Errorf("decoding GitHub releases list: %w", err)
-	}
 
 	channel := strings.ToLower(strings.TrimSpace(req.Channel))
 	var best *Release
-	for _, item := range list {
-		if item.Draft {
-			continue
+	var firstETag string
+
+	for page := 0; page < maxGitHubListPages && nextURL != ""; page++ {
+		pageETag := ""
+		if page == 0 {
+			pageETag = req.ETag
 		}
-		rel, err := convertGHRelease(item, resp.Header.Get("ETag"))
+		list, etag, linkNext, notModified, err := s.fetchReleasesPage(ctx, nextURL, pageETag)
 		if err != nil {
-			continue
+			return nil, err
 		}
-		if channel != "" && channel != "prerelease" && channel != "all" {
-			if rel.Version.IsPrerelease() && !strings.Contains(strings.ToLower(rel.Version.Prerelease()), channel) {
+		if notModified {
+			return &Release{
+				NotModified: true,
+				ETag:        etag,
+			}, nil
+		}
+		if page == 0 {
+			firstETag = etag
+		}
+		for _, item := range list {
+			if item.Draft {
 				continue
 			}
+			rel, err := convertGHRelease(item, firstETag)
+			if err != nil {
+				continue
+			}
+			if channel != "" && channel != "prerelease" && channel != "all" {
+				if rel.Version.IsPrerelease() && !strings.Contains(strings.ToLower(rel.Version.Prerelease()), channel) {
+					continue
+				}
+			}
+			if best == nil || best.Version.Less(rel.Version) {
+				best = rel
+			}
 		}
-		if best == nil || best.Version.Less(rel.Version) {
-			best = rel
+		if len(list) == 0 || linkNext == "" {
+			break
 		}
+		resolvedNext, err := s.resolveNextPageURL(nextURL, linkNext)
+		if err != nil {
+			return nil, err
+		}
+		nextURL = resolvedNext
 	}
 	if best == nil {
 		return nil, fmt.Errorf("molt: no matching GitHub release found")
 	}
 	return best, nil
+}
+
+func (s *GitHubSource) fetchReleasesPage(ctx context.Context, endpoint, etag string) (list []ghRelease, respETag, nextLink string, notModified bool, err error) {
+	httpReq, err := s.newRequest(ctx, endpoint, etag, "application/vnd.github+json")
+	if err != nil {
+		return nil, "", "", false, err
+	}
+	resp, err := s.client.Do(httpReq)
+	if err != nil {
+		return nil, "", "", false, fmt.Errorf("listing GitHub releases: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, resp.Header.Get("ETag"), "", true, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", "", false, fmt.Errorf("github api %s returned status %d", endpoint, resp.StatusCode)
+	}
+
+	body, err := readBounded(resp.Body, defaultMaxMetadataSize)
+	if err != nil {
+		return nil, "", "", false, fmt.Errorf("reading GitHub releases list: %w", err)
+	}
+	if err := json.Unmarshal(body, &list); err != nil {
+		return nil, "", "", false, fmt.Errorf("decoding GitHub releases list: %w", err)
+	}
+	return list, resp.Header.Get("ETag"), parseNextLink(resp.Header.Get("Link")), false, nil
+}
+
+func (s *GitHubSource) resolveNextPageURL(currentURL, nextLink string) (string, error) {
+	cur, err := url.Parse(currentURL)
+	if err != nil {
+		return "", err
+	}
+	ref, err := url.Parse(strings.TrimSpace(nextLink))
+	if err != nil {
+		return "", fmt.Errorf("invalid Link next URL %q: %w", nextLink, err)
+	}
+	resolved := cur.ResolveReference(ref)
+	if _, err := validateURL(resolved.String(), s.cfg.AllowInsecureHTTP); err != nil {
+		return "", err
+	}
+	if s.baseURL != nil && (!strings.EqualFold(resolved.Scheme, s.baseURL.Scheme) || !strings.EqualFold(resolved.Host, s.baseURL.Host)) {
+		return "", fmt.Errorf("%w: pagination Link next crossed origin to %s", ErrInsecureURL, resolved.Host)
+	}
+	return resolved.String(), nil
+}
+
+// parseNextLink extracts the target URL of the RFC 5988 rel="next" entry from a Link header.
+func parseNextLink(header string) string {
+	for _, part := range strings.Split(header, ",") {
+		part = strings.TrimSpace(part)
+		if !strings.HasPrefix(part, "<") {
+			continue
+		}
+		end := strings.IndexByte(part, '>')
+		if end <= 1 {
+			continue
+		}
+		target := strings.TrimSpace(part[1:end])
+		params := part[end+1:]
+		for _, param := range strings.Split(params, ";") {
+			param = strings.TrimSpace(param)
+			kv := strings.SplitN(param, "=", 2)
+			if len(kv) != 2 || !strings.EqualFold(strings.TrimSpace(kv[0]), "rel") {
+				continue
+			}
+			val := strings.Trim(strings.TrimSpace(kv[1]), `"`)
+			for _, rel := range strings.Fields(val) {
+				if strings.EqualFold(rel, "next") {
+					return target
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // Open streams a release asset from its download URL.
@@ -216,7 +302,7 @@ func (s *GitHubSource) Open(ctx context.Context, asset Asset) (io.ReadCloser, er
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.client.Do(httpReq)
+	resp, err := s.downloadClient.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("downloading %s: %w", asset.Name, err)
 	}

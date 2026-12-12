@@ -6,7 +6,7 @@ Zero-dependency Go self-updater (`go 1.24+`) with fail-closed Ed25519 signature 
 - **Fail-closed verification**: domain-separated Ed25519 (`"molt-v1\x00" || payload`) + constant-time SHA-256; never falls back to checksum-only.
 - **Two-tier trust model**: Tier 1 embedded public keys (multi-key overlap rotation) and Tier 2 offline root keys delegating to time-bounded, revocable CI keys via `signing-keys.json`.
 - **Package-manager guards**: detects Homebrew, Nix, Snap, Flatpak, APT, RPM, Scoop, Winget, Mac App Store, Microsoft Store, macOS App Translocation, and `go install`.
-- **Safe archives & atomic replacement**: kernel-confined `os.Root` extraction with zip-slip/symlink/size-cap guards, sibling atomic rename on Unix, two-step backup/rollback rename + `CleanupOld` on Windows, and cross-process file locking (`flock` / `LockFileEx`).
+- **Safe archives & atomic replacement**: kernel-confined `os.Root` extraction with zip-slip/symlink/NTFS-ADS/size-cap guards, sibling atomic rename on Unix, two-step backup/rollback rename + `CleanupOld` on Windows, macOS `.app` bundle replacement (`AppBundleApplier`), Windows WiX MSI handoff (`MSIApplier`), and cross-process file locking (`flock` / `LockFileEx`).
 - **Optional Cobra integration**: nested submodule `github.com/spf13/molt/cobracmd` keeps Cobra out of the root dependency graph.
 
 ## Install
@@ -184,14 +184,58 @@ src, err := molt.NewManifestSource(molt.ManifestConfig{
 - `stderr` is not a TTY
 - `CurrentVersion` is empty or `"dev"`
 
+## macOS `.app` Bundles & Windows WiX MSI (Dual GUI + Companion CLI Sync)
+
+When a desktop application ships both a GUI and a bundled companion CLI (such as a symlinked `/usr/local/bin/mycli -> /Applications/MyApp.app/Contents/MacOS/mycli` on macOS or a per-user WiX MSI install on Windows), use `AppBundleApplier` and `MSIApplier` with a shared `LockPath` and `BusyCheck` hook so GUI and CLI always stay in sync and never interrupt active work.
+
+### macOS `AppBundleApplier`
+
+- Rejects `/AppTranslocation/` in `CanApply` before download (`ErrAppTranslocated`).
+- Checks parent directory writability before staging; supports `OnNotWritable` fallback (defaulting to opening a verified `.dmg` in Finder via `open`).
+- Extracts signed `.app` `.zip` archives with `ditto -x -k` (preserving xattrs, symlinks, and executable bits), verifies `codesign --verify --deep --strict`, designated Apple `TeamID` requirement, and Gatekeeper (`spctl --assess --type execute`) fail-closed before touching the live bundle.
+- Runs `BusyCheck`, optionally stops the running GUI (`StopRunning`), atomically swaps `.app` with rollback on failure, and relaunches via `open -n`.
+
+```go
+applier := &molt.AppBundleApplier{
+	AppPath:  "/Applications/MyApp.app",
+	TeamID:   "ABCDE12345",
+	LockPath: filepath.Join(cacheDir, "update.lock"),
+	BusyCheck: func(ctx context.Context) error {
+		if guiHasActiveJob() {
+			return fmt.Errorf("%w: active job running", molt.ErrBusy)
+		}
+		return nil
+	},
+	StopRunning: stopRunningGUI,
+}
+```
+
+### Windows `MSIApplier`
+
+- Verifies Authenticode fail-closed (`Get-AuthenticodeSignature` with `-NoProfile -NonInteractive`, asserting `Status == Valid` plus pinned `ExpectedThumbprint` and/or `ExpectedPublisher`) before launching `msiexec.exe`.
+- Copies the verified `.msi` to a private temp directory outside the install dir and launches a detached PowerShell helper (`CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS`) that waits for `WaitPIDs` (including the invoking CLI via `IncludeCurrentPID: true`), runs `msiexec.exe /i "<msiPath>" /qn /norestart`, relaunches `RelaunchExe`, and removes its temp directory — avoiding Windows `ERROR_SUCCESS_REBOOT_REQUIRED` (`3010`) file-lock errors.
+
+```go
+applier := &molt.MSIApplier{
+	ExpectedThumbprint: "0123456789ABCDEF0123456789ABCDEF01234567",
+	ExpectedPublisher:  "Acme Corp",
+	LockPath:           filepath.Join(cacheDir, "update.lock"),
+	BusyCheck:          checkGUINotBusy,
+	WaitPIDs:           runningGUIPIDs,
+	IncludeCurrentPID:  true,
+	RelaunchExe:        `C:\Users\Alice\AppData\Local\Programs\MyApp\MyApp.exe`,
+}
+```
+
 ## Local Multi-Module Development
 
-Before `v0.1.0` is tagged, test both the root module and `cobracmd` together using a local (gitignored) Go workspace:
+Test the root module and the `cobracmd` submodule together against local edits using a gitignored Go workspace:
 
 ```sh
 go work init . ./cobracmd
-go work edit -replace github.com/spf13/molt@v0.0.0=.
+go work edit -replace github.com/spf13/molt@v0.1.0=.
 go test -race ./... ./cobracmd/...
+rm -f go.work go.work.sum
 ```
 
 ## License

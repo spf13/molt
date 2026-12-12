@@ -48,11 +48,45 @@ func validateURL(rawURL string, allowInsecureHTTP bool) (*url.URL, error) {
 }
 
 func safeHTTPClient(base *http.Client, allowInsecureHTTP bool) *http.Client {
+	c := cloneHTTPClient(base, allowInsecureHTTP)
+	if c.Timeout == 0 {
+		c.Timeout = defaultHTTPTimeout
+	}
+	return c
+}
+
+// safeDownloadClient builds an HTTP client for streaming artifact downloads.
+// It applies the same redirect and Authorization-stripping guards as safeHTTPClient
+// while avoiding a short whole-request Client.Timeout that would abort large downloads.
+// If the caller explicitly configured base.Timeout > 0, that timeout is respected;
+// otherwise ResponseHeaderTimeout is bounded to defaultHTTPTimeout on cloneable transports.
+func safeDownloadClient(base *http.Client, allowInsecureHTTP bool) *http.Client {
+	c := cloneHTTPClient(base, allowInsecureHTTP)
+	if c.Timeout == 0 {
+		switch tr := c.Transport.(type) {
+		case nil:
+			if def, ok := http.DefaultTransport.(*http.Transport); ok {
+				cloned := def.Clone()
+				if cloned.ResponseHeaderTimeout == 0 {
+					cloned.ResponseHeaderTimeout = defaultHTTPTimeout
+				}
+				c.Transport = cloned
+			}
+		case *http.Transport:
+			cloned := tr.Clone()
+			if cloned.ResponseHeaderTimeout == 0 {
+				cloned.ResponseHeaderTimeout = defaultHTTPTimeout
+			}
+			c.Transport = cloned
+		}
+	}
+	return c
+}
+
+func cloneHTTPClient(base *http.Client, allowInsecureHTTP bool) *http.Client {
 	var c http.Client
 	if base != nil {
 		c = *base
-	} else {
-		c = http.Client{Timeout: defaultHTTPTimeout}
 	}
 	origCheck := c.CheckRedirect
 	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {

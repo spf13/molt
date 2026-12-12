@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestGitHubSourceETagAndTokenSecurity(t *testing.T) {
@@ -275,5 +277,119 @@ func TestManifestSourceHeaderFuncAndETag(t *testing.T) {
 	}
 	if !rel304.NotModified {
 		t.Fatalf("expected 304 NotModified")
+	}
+}
+
+func TestSafeHTTPClientDefaultTimeoutAndDownloadStreaming(t *testing.T) {
+	if got := safeHTTPClient(nil, false).Timeout; got != defaultHTTPTimeout {
+		t.Fatalf("safeHTTPClient(nil).Timeout = %v, want %v", got, defaultHTTPTimeout)
+	}
+	if got := safeHTTPClient(&http.Client{}, false).Timeout; got != defaultHTTPTimeout {
+		t.Fatalf("safeHTTPClient(zero Timeout).Timeout = %v, want %v", got, defaultHTTPTimeout)
+	}
+	if got := safeHTTPClient(&http.Client{Timeout: 7 * time.Second}, false).Timeout; got != 7*time.Second {
+		t.Fatalf("safeHTTPClient(explicit 7s).Timeout = %v, want 7s", got)
+	}
+
+	dl := safeDownloadClient(&http.Client{}, false)
+	if dl.Timeout != 0 {
+		t.Fatalf("safeDownloadClient(zero Timeout).Timeout = %v, want 0 (streaming safe)", dl.Timeout)
+	}
+	tr, ok := dl.Transport.(*http.Transport)
+	if !ok || tr.ResponseHeaderTimeout != defaultHTTPTimeout {
+		t.Fatalf("safeDownloadClient ResponseHeaderTimeout = %v, want %v", tr, defaultHTTPTimeout)
+	}
+	if got := safeDownloadClient(&http.Client{Timeout: 12 * time.Second}, false).Timeout; got != 12*time.Second {
+		t.Fatalf("safeDownloadClient(explicit 12s).Timeout = %v, want 12s", got)
+	}
+}
+
+func TestGitHubSourceListPaginationLinkNext(t *testing.T) {
+	var pageCalls atomic.Int32
+	var page2ETag atomic.Value
+	var srv *httptest.Server
+
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/acme/tool/releases" {
+			http.NotFound(w, r)
+			return
+		}
+		page := r.URL.Query().Get("page")
+		pageCalls.Add(1)
+
+		switch page {
+		case "", "1":
+			w.Header().Set("ETag", `"page1-etag"`)
+			w.Header().Set("Link", fmt.Sprintf(`<%s/repos/acme/tool/releases?per_page=30&page=2>; rel="next", <%s/repos/acme/tool/releases?per_page=30&page=3>; rel="last"`, srv.URL, srv.URL))
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"tag_name": "v0.1.0", "assets": []map[string]any{}},
+				{"tag_name": "v0.2.0-beta.1", "prerelease": true, "assets": []map[string]any{}},
+			})
+		case "2":
+			page2ETag.Store(r.Header.Get("If-None-Match"))
+			w.Header().Set("Link", fmt.Sprintf(`<%s/repos/acme/tool/releases?per_page=30&page=3>; rel="next"`, srv.URL))
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"tag_name": "v0.3.0-rc.1", "prerelease": true, "assets": []map[string]any{}},
+			})
+		case "3":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"tag_name": "v0.3.0", "assets": []map[string]any{}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	src, err := NewGitHubSource(GitHubConfig{
+		Owner:              "acme",
+		Repo:               "tool",
+		BaseURL:            srv.URL,
+		IncludePrereleases: true,
+		HTTPClient:         srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewGitHubSource: %v", err)
+	}
+
+	rel, err := src.Latest(t.Context(), CheckRequest{ETag: `"stale-etag"`})
+	if err != nil {
+		t.Fatalf("Latest paginated: %v", err)
+	}
+	if rel.Version.String() != "v0.3.0" {
+		t.Fatalf("Version = %s, want v0.3.0 from page 3", rel.Version)
+	}
+	if rel.ETag != `"page1-etag"` {
+		t.Fatalf("ETag = %q, want page 1 ETag", rel.ETag)
+	}
+	if pageCalls.Load() != 3 {
+		t.Fatalf("pageCalls = %d, want 3", pageCalls.Load())
+	}
+	if got := page2ETag.Load(); got != "" {
+		t.Fatalf("page 2 unexpectedly received If-None-Match = %q", got)
+	}
+
+	// Cross-origin Link: rel="next" must be refused so tokens cannot leak.
+	badLinkSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Link", `<https://evil.example.com/releases?page=2>; rel="next"`)
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{"tag_name": "v0.1.0", "assets": []map[string]any{}},
+		})
+	}))
+	defer badLinkSrv.Close()
+
+	badSrc, err := NewGitHubSource(GitHubConfig{
+		Owner:              "acme",
+		Repo:               "tool",
+		BaseURL:            badLinkSrv.URL,
+		Token:              "secret-token",
+		IncludePrereleases: true,
+		HTTPClient:         badLinkSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewGitHubSource(badLink): %v", err)
+	}
+	if _, err := badSrc.Latest(t.Context(), CheckRequest{}); !errors.Is(err, ErrInsecureURL) {
+		t.Fatalf("cross-origin Link next err = %v, want ErrInsecureURL", err)
 	}
 }

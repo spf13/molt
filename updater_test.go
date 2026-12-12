@@ -514,27 +514,27 @@ func TestBinarySwapRollbackAndCleanupAndLock(t *testing.T) {
 		}
 	})
 
-	t.Run("CleanupOld removes stale .old.* and .new.* leftovers only", func(t *testing.T) {
+	t.Run("CleanupOld removes stale .old.* backups while leaving .new.* untouched", func(t *testing.T) {
 		dir := t.TempDir()
 		exe := filepath.Join(dir, "demo.exe")
 		stale1 := exe + ".old.123"
 		stale2 := exe + ".old.456"
-		stale3 := exe + ".new.789"
+		activeStaging := exe + ".new.789"
 		keep := filepath.Join(dir, "other.txt")
-		for _, p := range []string{exe, stale1, stale2, stale3, keep} {
+		for _, p := range []string{exe, stale1, stale2, activeStaging, keep} {
 			_ = os.WriteFile(p, []byte("x"), 0o644)
 		}
 		if err := CleanupOld(exe); err != nil {
 			t.Fatalf("CleanupOld: %v", err)
 		}
-		for _, gone := range []string{stale1, stale2, stale3} {
+		for _, gone := range []string{stale1, stale2} {
 			if _, err := os.Stat(gone); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("expected %s to be deleted", gone)
 			}
 		}
-		for _, present := range []string{exe, keep} {
+		for _, present := range []string{exe, activeStaging, keep} {
 			if _, err := os.Stat(present); err != nil {
-				t.Fatalf("expected %s to remain: %v", present, err)
+				t.Fatalf("expected %s to remain untouched: %v", present, err)
 			}
 		}
 	})
@@ -559,4 +559,30 @@ func TestBinarySwapRollbackAndCleanupAndLock(t *testing.T) {
 		}
 		_ = unlock2()
 	})
+}
+
+func TestCheckPropagatesResolveTargetError(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("source must not be queried when resolveTarget fails")
+	}))
+	defer srv.Close()
+
+	src, err := NewManifestSource(ManifestConfig{URL: srv.URL + "/manifest.json", HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatalf("NewManifestSource: %v", err)
+	}
+	wantErr := errors.New("simulated os.Executable failure")
+	u, err := New(Config{
+		AppName:                     "demo",
+		CurrentVersion:              "v0.1.0",
+		Source:                      src,
+		InsecureSkipVerifySignature: true,
+		executableFn:                func() (string, error) { return "", wantErr },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := u.Check(t.Context()); !errors.Is(err, wantErr) {
+		t.Fatalf("Check err = %v, want %v", err, wantErr)
+	}
 }

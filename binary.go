@@ -144,9 +144,10 @@ func swapWithBackup(dstPath, stagedPath string, rename func(string, string) erro
 	return nil
 }
 
-// CleanupOld removes stale "<exe>.old.*" backup binaries and "<exe>.new.*"
-// staging leftovers left behind after a previous or interrupted Windows
-// self-update. Safe to call at startup on every platform.
+// CleanupOld removes stale "<exe>.old.*" backup binaries left behind after a
+// previous Windows self-update. Active "<exe>.new.*" staging files are never
+// touched so concurrent updaters are not disrupted. Safe to call at startup on
+// every platform.
 func CleanupOld(exePath string) error {
 	exePath = strings.TrimSpace(exePath)
 	if exePath == "" {
@@ -155,7 +156,6 @@ func CleanupOld(exePath string) error {
 	dir := filepath.Dir(exePath)
 	base := filepath.Base(exePath)
 	oldPrefix := base + ".old."
-	newPrefix := base + ".new."
 
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -170,7 +170,7 @@ func CleanupOld(exePath string) error {
 			continue
 		}
 		name := entry.Name()
-		if strings.HasPrefix(name, oldPrefix) || strings.HasPrefix(name, newPrefix) {
+		if strings.HasPrefix(name, oldPrefix) {
 			if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				errs = append(errs, err)
 			}

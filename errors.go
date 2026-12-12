@@ -68,6 +68,26 @@ var (
 
 	// ErrInvalidVersion is returned when a version string does not conform to SemVer 2.0.
 	ErrInvalidVersion = errors.New("molt: invalid semantic version")
+
+	// ErrUnsupportedPlatform is returned when an Applier is invoked on an
+	// operating system it does not support.
+	ErrUnsupportedPlatform = errors.New("molt: unsupported platform for this applier")
+
+	// ErrAppTranslocated is returned when a macOS .app bundle is running from
+	// an App Translocation path and must be moved to /Applications before updating.
+	ErrAppTranslocated = errors.New("molt: application is running from App Translocation")
+
+	// ErrBusy is returned when an application reports active work via BusyCheck
+	// and refuses an in-place update.
+	ErrBusy = errors.New("molt: application is busy")
+
+	// ErrCodeSignInvalid is returned when macOS codesign, Team ID requirement, or
+	// Gatekeeper verification fails.
+	ErrCodeSignInvalid = errors.New("molt: code signature verification failed")
+
+	// ErrAuthenticodeInvalid is returned when Windows Authenticode verification
+	// fails or expected signer identity is not configured.
+	ErrAuthenticodeInvalid = errors.New("molt: Authenticode signature verification failed")
 )
 
 // ManagedInstallError wraps ErrManagedInstall with details about the detected

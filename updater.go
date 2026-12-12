@@ -56,8 +56,9 @@ type Config struct {
 	Getenv     func(string) string
 	IsTerminal func() bool
 
-	// detectFn is an internal test seam for package-manager detection.
-	detectFn func(string) ManagerInfo
+	// detectFn and executableFn are internal test seams.
+	detectFn     func(string) ManagerInfo
+	executableFn func() (string, error)
 }
 
 // Updater orchestrates checking, planning, verifying, and applying updates.
@@ -148,8 +149,12 @@ func (u *Updater) now() time.Time {
 func (u *Updater) resolveTarget() (Target, error) {
 	exe := strings.TrimSpace(u.cfg.ExecutablePath)
 	if exe == "" {
+		exeFn := os.Executable
+		if u.cfg.executableFn != nil {
+			exeFn = u.cfg.executableFn
+		}
 		var err error
-		exe, err = os.Executable()
+		exe, err = exeFn()
 		if err != nil {
 			return Target{}, fmt.Errorf("resolving executable path: %w", err)
 		}
@@ -190,7 +195,10 @@ func (u *Updater) checkManagerGuard(mgr ManagerInfo) error {
 // Check queries the configured Source for the latest release and returns update availability,
 // package-manager status, and anti-downgrade classification without modifying disk state.
 func (u *Updater) Check(ctx context.Context) (*CheckResult, error) {
-	target, _ := u.resolveTarget()
+	target, err := u.resolveTarget()
+	if err != nil {
+		return nil, err
+	}
 	mgr := u.detectManager(target.ExecutablePath)
 	return u.checkWithContext(ctx, "", target, mgr)
 }
@@ -236,10 +244,36 @@ func (u *Updater) checkWithContext(ctx context.Context, etag string, target Targ
 	if binName == "" {
 		binName = target.AppName
 	}
-	if asset, err := MatchAsset(rel.Assets, u.goos, u.goarch, binName); err == nil {
+	if asset, err := u.matchAsset(rel.Assets, binName); err == nil {
 		res.Asset = &asset
 	}
 	return res, nil
+}
+
+type rawArtifactApplier interface {
+	expectsRawArtifact() bool
+}
+
+type assetMatcherApplier interface {
+	matchAsset(assets []Asset, goos, goarch, binaryName string) (Asset, error)
+}
+
+func (u *Updater) matchAsset(assets []Asset, binName string) (Asset, error) {
+	if matcher, ok := u.applier.(assetMatcherApplier); ok {
+		return matcher.matchAsset(assets, u.goos, u.goarch, binName)
+	}
+	return MatchAsset(assets, u.goos, u.goarch, binName)
+}
+
+type heldLockKey struct{}
+
+func withHeldLock(ctx context.Context, lockPath string) context.Context {
+	return context.WithValue(ctx, heldLockKey{}, filepath.Clean(lockPath))
+}
+
+func hasHeldLock(ctx context.Context, lockPath string) bool {
+	held, ok := ctx.Value(heldLockKey{}).(string)
+	return ok && held != "" && held == filepath.Clean(lockPath)
 }
 
 // Plan computes a dry-run update plan showing exact version delta, matched asset,
@@ -350,7 +384,7 @@ func (u *Updater) Apply(ctx context.Context) (*ApplyResult, error) {
 	if binName == "" {
 		binName = target.AppName
 	}
-	asset, err := MatchAsset(rel.Assets, u.goos, u.goarch, binName)
+	asset, err := u.matchAsset(rel.Assets, binName)
 	if err != nil {
 		return nil, err
 	}
@@ -376,19 +410,26 @@ func (u *Updater) Apply(ctx context.Context) (*ApplyResult, error) {
 		return nil, err
 	}
 
-	extractDir := filepath.Join(stageDir, "extracted")
-	stagedBin, err := Extract(artifactPath, extractDir, asset.Format, binName, u.cfg.MaxExtractBytes)
-	if err != nil {
-		return nil, err
+	var extractDir, stagedBin string
+	if raw, ok := u.applier.(rawArtifactApplier); ok && raw.expectsRawArtifact() {
+		extractDir = stageDir
+		stagedBin = artifactPath
+	} else {
+		extractDir = filepath.Join(stageDir, "extracted")
+		stagedBin, err = Extract(artifactPath, extractDir, asset.Format, binName, u.cfg.MaxExtractBytes)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// 6. Optional cross-process lock + Applier.Apply
-	if strings.TrimSpace(u.cfg.LockPath) != "" {
-		unlock, err := Lock(u.cfg.LockPath)
+	if lockPath := strings.TrimSpace(u.cfg.LockPath); lockPath != "" {
+		unlock, err := Lock(lockPath)
 		if err != nil {
 			return nil, err
 		}
 		defer func() { _ = unlock() }()
+		ctx = withHeldLock(ctx, lockPath)
 	}
 
 	staged := StagedUpdate{

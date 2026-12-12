@@ -279,9 +279,9 @@ func validateArchiveEntryPath(raw string) (string, error) {
 	if strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "\\") {
 		return "", fmt.Errorf("%w: absolute path %q", ErrUnsafeArchivePath, raw)
 	}
-	// Reject Windows drive-letter paths even on Unix (e.g. "C:\evil" or "C:evil").
-	if len(raw) >= 2 && raw[1] == ':' && ((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) {
-		return "", fmt.Errorf("%w: drive-letter path %q", ErrUnsafeArchivePath, raw)
+	// Reject ':' in any path segment (Windows drive letters and NTFS Alternate Data Streams).
+	if strings.ContainsRune(raw, ':') {
+		return "", fmt.Errorf("%w: colon not permitted in archive path %q", ErrUnsafeArchivePath, raw)
 	}
 
 	slash := strings.ReplaceAll(raw, "\\", "/")
@@ -305,8 +305,8 @@ func validateLinkTarget(entryRel, linkTarget string, isHardlink bool) error {
 	if strings.HasPrefix(linkTarget, "/") || strings.HasPrefix(linkTarget, "\\") {
 		return fmt.Errorf("%w: absolute link target %q", ErrUnsafeArchivePath, linkTarget)
 	}
-	if len(linkTarget) >= 2 && linkTarget[1] == ':' {
-		return fmt.Errorf("%w: drive-letter link target %q", ErrUnsafeArchivePath, linkTarget)
+	if strings.ContainsRune(linkTarget, ':') {
+		return fmt.Errorf("%w: colon not permitted in link target %q", ErrUnsafeArchivePath, linkTarget)
 	}
 
 	normTarget := strings.ReplaceAll(linkTarget, "\\", "/")

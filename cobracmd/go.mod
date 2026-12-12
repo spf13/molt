@@ -4,7 +4,7 @@ go 1.24
 
 require (
 	github.com/spf13/cobra v1.10.2
-	github.com/spf13/molt v0.0.0
+	github.com/spf13/molt v0.1.0
 )
 
 require (

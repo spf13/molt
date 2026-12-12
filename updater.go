@@ -1,0 +1,721 @@
+package molt
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Config configures an Updater.
+type Config struct {
+	AppName        string
+	CurrentVersion string
+	Source         Source
+	Applier        Applier
+
+	// Tier 1 embedded Ed25519 public keys (supports multiple keys for overlap rotation).
+	PublicKeys []PublicKey
+	// Tier 2 offline root Ed25519 public keys used to verify signing-keys.json.sig.
+	RootKeys []PublicKey
+	// InsecureSkipVerifySignature must be explicitly true to allow empty PublicKeys & RootKeys.
+	InsecureSkipVerifySignature bool
+
+	// AllowInsecureHTTP allows http:// URLs (defaults to false: HTTPS only).
+	AllowInsecureHTTP bool
+	// AllowDowngrade permits installing a version equal to or older than CurrentVersion.
+	AllowDowngrade bool
+	// AllowGoInstallOverride permits self-overwriting a binary in $GOBIN/$GOPATH/bin/~/go/bin.
+	// Package-database managers (Homebrew, Nix, Snap, Flatpak, APT, RPM, Scoop, Winget, MAS, MSStore)
+	// are NEVER bypassed by this flag.
+	AllowGoInstallOverride bool
+
+	MaxDownloadBytes int64 // Default 256 MiB
+	MaxExtractBytes  int64 // Default 512 MiB
+
+	ExecutablePath string // Defaults to os.Executable()
+	BinaryName     string // Defaults to AppName or basename(ExecutablePath)
+	Channel        string
+	TargetVersion  string
+	GOOS           string // Defaults to runtime.GOOS
+	GOARCH         string // Defaults to runtime.GOARCH
+
+	LockPath       string
+	CacheDir       string
+	CacheTTL       time.Duration // Default 24h
+	RefreshTimeout time.Duration // Default 2s
+
+	Now        func() time.Time
+	Getenv     func(string) string
+	IsTerminal func() bool
+
+	// detectFn is an internal test seam for package-manager detection.
+	detectFn func(string) ManagerInfo
+}
+
+// Updater orchestrates checking, planning, verifying, and applying updates.
+type Updater struct {
+	cfg        Config
+	current    Version
+	applier    Applier
+	verifier   *Verifier
+	goos       string
+	goarch     string
+	binaryName string
+
+	bgWG       sync.WaitGroup
+	refreshing atomic.Bool
+}
+
+// New validates cfg and constructs an Updater.
+// It fails closed with ErrNoPublicKeys when both PublicKeys and RootKeys are
+// empty unless cfg.InsecureSkipVerifySignature is explicitly set to true.
+func New(cfg Config) (*Updater, error) {
+	if cfg.Source == nil {
+		return nil, fmt.Errorf("molt: Source is required")
+	}
+	if !cfg.InsecureSkipVerifySignature && len(cfg.PublicKeys) == 0 && len(cfg.RootKeys) == 0 {
+		return nil, ErrNoPublicKeys
+	}
+
+	var cur Version
+	cv := strings.TrimSpace(cfg.CurrentVersion)
+	if cv != "" && !strings.EqualFold(cv, "dev") {
+		parsed, err := ParseVersion(cv)
+		if err != nil {
+			return nil, fmt.Errorf("current version: %w", err)
+		}
+		cur = parsed
+	}
+
+	if cfg.MaxDownloadBytes <= 0 {
+		cfg.MaxDownloadBytes = defaultMaxDownloadSize
+	}
+	if cfg.MaxExtractBytes <= 0 {
+		cfg.MaxExtractBytes = defaultMaxExtractSize
+	}
+	if cfg.CacheTTL <= 0 {
+		cfg.CacheTTL = defaultCacheTTL
+	}
+	if cfg.RefreshTimeout <= 0 {
+		cfg.RefreshTimeout = defaultRefreshTimeout
+	}
+
+	goos := strings.TrimSpace(cfg.GOOS)
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	goarch := strings.TrimSpace(cfg.GOARCH)
+	if goarch == "" {
+		goarch = runtime.GOARCH
+	}
+
+	binaryName := strings.TrimSpace(cfg.BinaryName)
+	if binaryName == "" {
+		binaryName = strings.TrimSpace(cfg.AppName)
+	}
+
+	applier := cfg.Applier
+	if applier == nil {
+		applier = &BinaryApplier{BinaryName: binaryName}
+	}
+
+	return &Updater{
+		cfg:        cfg,
+		current:    cur,
+		applier:    applier,
+		verifier:   &Verifier{PublicKeys: cfg.PublicKeys, RootKeys: cfg.RootKeys, Now: cfg.Now},
+		goos:       goos,
+		goarch:     goarch,
+		binaryName: binaryName,
+	}, nil
+}
+
+func (u *Updater) now() time.Time {
+	if u.cfg.Now != nil {
+		return u.cfg.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (u *Updater) resolveTarget() (Target, error) {
+	exe := strings.TrimSpace(u.cfg.ExecutablePath)
+	if exe == "" {
+		var err error
+		exe, err = os.Executable()
+		if err != nil {
+			return Target{}, fmt.Errorf("resolving executable path: %w", err)
+		}
+	}
+	resolved := exe
+	if r, err := filepath.EvalSymlinks(exe); err == nil && r != "" {
+		resolved = r
+	}
+	appName := u.cfg.AppName
+	if appName == "" {
+		appName = filepath.Base(exe)
+	}
+	return Target{
+		ExecutablePath: exe,
+		ResolvedPath:   resolved,
+		AppName:        appName,
+		CurrentVersion: u.current,
+	}, nil
+}
+
+func (u *Updater) detectManager(exePath string) ManagerInfo {
+	if u.cfg.detectFn != nil {
+		return u.cfg.detectFn(exePath)
+	}
+	return DetectManager(exePath)
+}
+
+func (u *Updater) checkManagerGuard(mgr ManagerInfo) error {
+	if !mgr.IsManaged() {
+		return nil
+	}
+	if mgr.Kind == ManagerGoInstall && u.cfg.AllowGoInstallOverride {
+		return nil
+	}
+	return &ManagedInstallError{Manager: mgr}
+}
+
+// Check queries the configured Source for the latest release and returns update availability,
+// package-manager status, and anti-downgrade classification without modifying disk state.
+func (u *Updater) Check(ctx context.Context) (*CheckResult, error) {
+	return u.checkWithETag(ctx, "")
+}
+
+func (u *Updater) checkWithETag(ctx context.Context, etag string) (*CheckResult, error) {
+	target, _ := u.resolveTarget()
+	mgr := u.detectManager(target.ExecutablePath)
+
+	rel, err := u.cfg.Source.Latest(ctx, CheckRequest{
+		Current:       u.current,
+		GOOS:          u.goos,
+		GOARCH:        u.goarch,
+		Channel:       u.cfg.Channel,
+		ETag:          etag,
+		TargetVersion: u.cfg.TargetVersion,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	res := &CheckResult{
+		Current:           u.current,
+		Manager:           mgr,
+		SignatureRequired: !u.cfg.InsecureSkipVerifySignature,
+		ETag:              rel.ETag,
+		NotModified:       rel.NotModified,
+		UpgradeRequired:   rel.UpgradeRequired,
+	}
+	if rel.NotModified {
+		return res, nil
+	}
+
+	res.Latest = rel.Version
+	res.ReleaseURL = rel.URL
+	res.ReleaseNotes = rel.Notes
+
+	if !u.current.IsZero() {
+		cmpVal := rel.Version.Compare(u.current)
+		res.UpdateAvailable = cmpVal > 0
+		res.Downgrade = cmpVal < 0
+	} else {
+		res.UpdateAvailable = !rel.Version.IsZero()
+	}
+
+	binName := u.binaryName
+	if binName == "" {
+		binName = target.AppName
+	}
+	if asset, err := MatchAsset(rel.Assets, u.goos, u.goarch, binName); err == nil {
+		res.Asset = &asset
+	}
+	return res, nil
+}
+
+// Plan computes a dry-run update plan showing exact version delta, matched asset,
+// package-manager status, and target writability without modifying disk state.
+func (u *Updater) Plan(ctx context.Context) (*Plan, error) {
+	target, err := u.resolveTarget()
+	if err != nil {
+		return nil, err
+	}
+	mgr := u.detectManager(target.ExecutablePath)
+
+	check, err := u.Check(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	plan := &Plan{
+		Current:           u.current,
+		Target:            check.Latest,
+		UpdateAvailable:   check.UpdateAvailable,
+		Downgrade:         check.Downgrade,
+		Asset:             check.Asset,
+		ExecutablePath:    target.ExecutablePath,
+		ResolvedPath:      target.ResolvedPath,
+		Manager:           mgr,
+		CanApply:          true,
+		SignatureRequired: !u.cfg.InsecureSkipVerifySignature,
+		UpgradeRequired:   check.UpgradeRequired,
+	}
+
+	if err := u.checkManagerGuard(mgr); err != nil {
+		plan.CanApply = false
+		plan.BlockedReason = err.Error()
+		return plan, nil
+	}
+	if err := u.applier.CanApply(ctx, target); err != nil {
+		plan.CanApply = false
+		plan.BlockedReason = err.Error()
+		return plan, nil
+	}
+	if check.Downgrade && !u.cfg.AllowDowngrade {
+		plan.CanApply = false
+		plan.BlockedReason = fmt.Sprintf("target %s is older than current %s", check.Latest, u.current)
+		return plan, nil
+	}
+	if !check.UpdateAvailable && !u.cfg.AllowDowngrade {
+		plan.CanApply = false
+		plan.BlockedReason = fmt.Sprintf("already on %s", u.current)
+		return plan, nil
+	}
+	if check.Asset == nil {
+		plan.CanApply = false
+		plan.BlockedReason = fmt.Sprintf("no matching asset for %s/%s", u.goos, u.goarch)
+		return plan, nil
+	}
+	return plan, nil
+}
+
+// Apply executes the strict fail-closed update pipeline:
+//  1. Package-manager guard
+//  2. Applier.CanApply writability check (fail fast before download)
+//  3. Source.Latest + anti-downgrade check
+//  4. Bounded HTTPS-only download of artifact, checksums, and signatures
+//  5. Fail-closed Ed25519 signature verification -> SHA-256 verification -> safe archive extraction
+//  6. Optional cross-process lock + Applier.Apply, always cleaning up staging temp dirs
+func (u *Updater) Apply(ctx context.Context) (*ApplyResult, error) {
+	// 1. Package-manager guard
+	target, err := u.resolveTarget()
+	if err != nil {
+		return nil, err
+	}
+	mgr := u.detectManager(target.ExecutablePath)
+	if err := u.checkManagerGuard(mgr); err != nil {
+		return nil, err
+	}
+
+	// 2. Fail fast on writability before any network download
+	if err := u.applier.CanApply(ctx, target); err != nil {
+		return nil, err
+	}
+
+	// 3. Query latest release + anti-downgrade guard
+	rel, err := u.cfg.Source.Latest(ctx, CheckRequest{
+		Current:       u.current,
+		GOOS:          u.goos,
+		GOARCH:        u.goarch,
+		Channel:       u.cfg.Channel,
+		TargetVersion: u.cfg.TargetVersion,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if rel.NotModified || rel.Version.IsZero() {
+		return nil, fmt.Errorf("molt: source returned no release version")
+	}
+
+	if !u.current.IsZero() {
+		cmpVal := rel.Version.Compare(u.current)
+		if cmpVal == 0 && !u.cfg.AllowDowngrade {
+			return nil, fmt.Errorf("%w: %s", ErrAlreadyCurrent, u.current)
+		}
+		if cmpVal < 0 && !u.cfg.AllowDowngrade {
+			return nil, fmt.Errorf("%w: target %s < current %s", ErrDowngrade, rel.Version, u.current)
+		}
+	}
+
+	binName := u.binaryName
+	if binName == "" {
+		binName = target.AppName
+	}
+	asset, err := MatchAsset(rel.Assets, u.goos, u.goarch, binName)
+	if err != nil {
+		return nil, err
+	}
+
+	// 4. Create staging dir (always cleaned up on return) and download bounded over HTTPS
+	stageDir, err := os.MkdirTemp("", "molt-stage-*")
+	if err != nil {
+		return nil, fmt.Errorf("creating staging directory: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(stageDir) }()
+
+	artifactPath := filepath.Join(stageDir, sanitizeBaseName(asset.Name))
+	if artifactPath == stageDir {
+		artifactPath = filepath.Join(stageDir, "artifact")
+	}
+	if err := u.downloadToFile(ctx, asset, artifactPath); err != nil {
+		return nil, err
+	}
+
+	// 5. Verify Ed25519 signature (FAIL-CLOSED) -> verify exact SHA-256 -> extract safely
+	verifiedSHA, verifiedKID, sigVerified, err := u.verifyArtifact(ctx, rel, asset, artifactPath)
+	if err != nil {
+		return nil, err
+	}
+
+	extractDir := filepath.Join(stageDir, "extracted")
+	stagedBin, err := Extract(artifactPath, extractDir, asset.Format, binName, u.cfg.MaxExtractBytes)
+	if err != nil {
+		return nil, err
+	}
+
+	// 6. Optional cross-process lock + Applier.Apply
+	if strings.TrimSpace(u.cfg.LockPath) != "" {
+		unlock, err := Lock(u.cfg.LockPath)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = unlock() }()
+	}
+
+	staged := StagedUpdate{
+		Release:  rel,
+		Asset:    asset,
+		FilePath: stagedBin,
+		Dir:      extractDir,
+		SHA256:   verifiedSHA,
+		Target:   target,
+	}
+	if err := u.applier.Apply(ctx, staged); err != nil {
+		return nil, err
+	}
+
+	return &ApplyResult{
+		PreviousVersion:   u.current,
+		NewVersion:        rel.Version,
+		Asset:             asset,
+		SHA256:            verifiedSHA,
+		SignatureVerified: sigVerified,
+		SigningKeyID:      verifiedKID,
+		ExecutablePath:    resolveTargetPath(target),
+	}, nil
+}
+
+func (u *Updater) verifyArtifact(ctx context.Context, rel *Release, asset Asset, artifactPath string) (shaHex, kid string, sigVerified bool, err error) {
+	if u.cfg.InsecureSkipVerifySignature {
+		// Even when signature verification is explicitly opted out, still verify SHA-256 if published.
+		if asset.SHA256 != "" {
+			got, err := VerifySHA256(artifactPath, asset.SHA256)
+			return got, "", false, err
+		}
+		if rel.ChecksumsAsset != nil {
+			csBytes, err := u.downloadBytes(ctx, *rel.ChecksumsAsset, defaultMaxMetadataSize)
+			if err != nil {
+				return "", "", false, err
+			}
+			sums, err := ParseChecksums(csBytes)
+			if err != nil {
+				return "", "", false, err
+			}
+			expected, ok := lookupChecksum(sums, asset.Name)
+			if !ok {
+				return "", "", false, fmt.Errorf("%w: %s", ErrChecksumMissing, asset.Name)
+			}
+			got, err := VerifySHA256(artifactPath, expected)
+			return got, "", false, err
+		}
+		got, err := SHA256File(artifactPath)
+		return got, "", false, err
+	}
+
+	// Fetch optional Tier 2 signing-keys.json + signing-keys.json.sig when RootKeys are configured.
+	var signingKeysJSON, signingKeysSig []byte
+	if len(u.cfg.RootKeys) > 0 && rel.SigningKeysAsset != nil {
+		signingKeysJSON, err = u.downloadBytes(ctx, *rel.SigningKeysAsset, defaultMaxMetadataSize)
+		if err != nil {
+			return "", "", false, fmt.Errorf("downloading signing-keys.json: %w", err)
+		}
+		keysSigURL := rel.SigningKeysAsset.SignatureURL
+		if keysSigURL == "" {
+			return "", "", false, fmt.Errorf("%w: signing-keys.json.sig", ErrSignatureMissing)
+		}
+		signingKeysSig, err = u.downloadSignature(ctx, Asset{
+			Name: rel.SigningKeysAsset.Name + ".sig",
+			URL:  keysSigURL,
+			Kind: AssetKindSig,
+		})
+		if err != nil {
+			return "", "", false, err
+		}
+	}
+
+	// Path A: Checksums file + detached checksums signature (GoReleaser standard).
+	if rel.ChecksumsAsset != nil {
+		var sigAsset *Asset
+		switch {
+		case rel.ChecksumsAsset.SignatureURL != "":
+			sigAsset = &Asset{
+				Name: rel.ChecksumsAsset.Name + ".sig",
+				URL:  rel.ChecksumsAsset.SignatureURL,
+				Kind: AssetKindSig,
+			}
+		case rel.SignatureAsset != nil:
+			sigAsset = rel.SignatureAsset
+		default:
+			return "", "", false, fmt.Errorf("%w: no signature for %s", ErrSignatureMissing, rel.ChecksumsAsset.Name)
+		}
+
+		checksumsBytes, err := u.downloadBytes(ctx, *rel.ChecksumsAsset, defaultMaxMetadataSize)
+		if err != nil {
+			return "", "", false, fmt.Errorf("downloading checksums: %w", err)
+		}
+		sigBytes, err := u.downloadSignature(ctx, *sigAsset)
+		if err != nil {
+			return "", "", false, err
+		}
+		kid, err = u.verifier.Verify(checksumsBytes, sigBytes, signingKeysJSON, signingKeysSig)
+		if err != nil {
+			return "", "", false, err
+		}
+		sums, err := ParseChecksums(checksumsBytes)
+		if err != nil {
+			return "", "", false, err
+		}
+		expected, ok := lookupChecksum(sums, asset.Name)
+		if !ok {
+			return "", "", false, fmt.Errorf("%w: %s", ErrChecksumMissing, asset.Name)
+		}
+		got, err := VerifySHA256(artifactPath, expected)
+		if err != nil {
+			return "", "", false, err
+		}
+		return got, kid, true, nil
+	}
+
+	// Path B: Signed manifest.json + per-asset SHA-256 (ManifestSource).
+	if len(rel.ManifestBytes) > 0 && rel.SignatureAsset != nil {
+		sigBytes, err := u.downloadSignature(ctx, *rel.SignatureAsset)
+		if err != nil {
+			return "", "", false, err
+		}
+		kid, err = u.verifier.Verify(rel.ManifestBytes, sigBytes, signingKeysJSON, signingKeysSig)
+		if err != nil {
+			return "", "", false, err
+		}
+		if strings.TrimSpace(asset.SHA256) == "" {
+			return "", "", false, fmt.Errorf("%w: manifest asset %s missing sha256", ErrChecksumMissing, asset.Name)
+		}
+		got, err := VerifySHA256(artifactPath, asset.SHA256)
+		if err != nil {
+			return "", "", false, err
+		}
+		return got, kid, true, nil
+	}
+
+	// Path C: Direct detached asset signature (<asset>.sig).
+	var sigAsset *Asset
+	if asset.SignatureURL != "" {
+		sigAsset = &Asset{
+			Name: asset.Name + ".sig",
+			URL:  asset.SignatureURL,
+			Kind: AssetKindSig,
+		}
+	} else if rel.SignatureAsset != nil {
+		sigAsset = rel.SignatureAsset
+	}
+	if sigAsset == nil {
+		return "", "", false, ErrSignatureMissing
+	}
+
+	sigBytes, err := u.downloadSignature(ctx, *sigAsset)
+	if err != nil {
+		return "", "", false, err
+	}
+	payloadBytes, err := os.ReadFile(artifactPath)
+	if err != nil {
+		return "", "", false, err
+	}
+	kid, err = u.verifier.Verify(payloadBytes, sigBytes, signingKeysJSON, signingKeysSig)
+	if err != nil {
+		return "", "", false, err
+	}
+	if strings.TrimSpace(asset.SHA256) != "" {
+		got, err := VerifySHA256(artifactPath, asset.SHA256)
+		if err != nil {
+			return "", "", false, err
+		}
+		return got, kid, true, nil
+	}
+	return SHA256Bytes(payloadBytes), kid, true, nil
+}
+
+func lookupChecksum(sums map[string]string, assetName string) (string, bool) {
+	if s, ok := sums[assetName]; ok {
+		return s, true
+	}
+	base := filepath.Base(assetName)
+	if s, ok := sums[base]; ok {
+		return s, true
+	}
+	return "", false
+}
+
+func (u *Updater) downloadToFile(ctx context.Context, asset Asset, dstPath string) error {
+	if _, err := validateURL(asset.URL, u.cfg.AllowInsecureHTTP); err != nil {
+		return err
+	}
+	rc, err := u.cfg.Source.Open(ctx, asset)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rc.Close() }()
+
+	f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, copyErr := copyBounded(f, rc, u.cfg.MaxDownloadBytes)
+	closeErr := f.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
+}
+
+func (u *Updater) downloadBytes(ctx context.Context, asset Asset, maxBytes int64) ([]byte, error) {
+	if _, err := validateURL(asset.URL, u.cfg.AllowInsecureHTTP); err != nil {
+		return nil, err
+	}
+	rc, err := u.cfg.Source.Open(ctx, asset)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rc.Close() }()
+	return readBounded(rc, maxBytes)
+}
+
+func (u *Updater) downloadSignature(ctx context.Context, asset Asset) ([]byte, error) {
+	data, err := u.downloadBytes(ctx, asset, defaultMaxMetadataSize)
+	if err != nil {
+		var statusErr *httpStatusError
+		if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
+			return nil, fmt.Errorf("%w: %s (404)", ErrSignatureMissing, asset.Name)
+		}
+		return nil, err
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return nil, ErrSignatureMissing
+	}
+	return data, nil
+}
+
+// CheckCached returns cached update availability immediately without blocking on
+// the network. If the cache is missing or older than CacheTTL (default 24h), it
+// triggers a bounded background refresh (default 2s). It performs zero network
+// requests when suppressed by environment variables, CI, non-TTY stderr, or dev version.
+func (u *Updater) CheckCached(ctx context.Context) (*CheckResult, error) {
+	isTTY := false
+	if u.cfg.IsTerminal != nil {
+		isTTY = u.cfg.IsTerminal()
+	} else {
+		isTTY = IsTerminal(os.Stderr)
+	}
+	getenv := u.cfg.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+
+	target, _ := u.resolveTarget()
+	mgr := u.detectManager(target.ExecutablePath)
+
+	res := &CheckResult{
+		Current:           u.current,
+		Manager:           mgr,
+		SignatureRequired: !u.cfg.InsecureSkipVerifySignature,
+		FromCache:         true,
+	}
+
+	if ShouldSkipCheck(u.cfg.AppName, u.cfg.CurrentVersion, isTTY, getenv) {
+		return res, nil
+	}
+
+	cachePath, err := resolveCacheFilePath(u.cfg.AppName, u.cfg.CacheDir)
+	if err != nil {
+		return res, nil
+	}
+
+	entry, _ := readCacheFile(cachePath)
+	now := u.now()
+	var prevETag string
+	stale := true
+
+	if entry != nil {
+		prevETag = entry.ETag
+		if !entry.CheckedAt.IsZero() && now.Sub(entry.CheckedAt) < u.cfg.CacheTTL {
+			stale = false
+		}
+		if entry.LatestVersion != "" {
+			if latest, err := ParseVersion(entry.LatestVersion); err == nil {
+				res.Latest = latest
+				res.ReleaseURL = entry.ReleaseURL
+				res.ETag = entry.ETag
+				if !u.current.IsZero() {
+					res.UpdateAvailable = u.current.Less(latest)
+				}
+			}
+		}
+	}
+
+	if stale && u.refreshing.CompareAndSwap(false, true) {
+		u.bgWG.Add(1)
+		bgCtx := context.WithoutCancel(ctx)
+		go func() {
+			defer u.bgWG.Done()
+			defer u.refreshing.Store(false)
+
+			refreshCtx, cancel := context.WithTimeout(bgCtx, u.cfg.RefreshTimeout)
+			defer cancel()
+
+			fresh, err := u.checkWithETag(refreshCtx, prevETag)
+			if err != nil {
+				return
+			}
+			updated := CacheEntry{
+				CheckedAt: u.now(),
+				ETag:      fresh.ETag,
+			}
+			if fresh.NotModified && entry != nil {
+				if updated.ETag == "" {
+					updated.ETag = entry.ETag
+				}
+				updated.LatestVersion = entry.LatestVersion
+				updated.ReleaseURL = entry.ReleaseURL
+			} else if !fresh.Latest.IsZero() {
+				updated.LatestVersion = fresh.Latest.String()
+				updated.ReleaseURL = fresh.ReleaseURL
+			}
+			_ = writeCacheFileAtomic(cachePath, updated)
+		}()
+	}
+
+	return res, nil
+}
+
+// Wait blocks until any in-flight background cache refresh launched by CheckCached completes.
+func (u *Updater) Wait() {
+	u.bgWG.Wait()
+}

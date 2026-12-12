@@ -1,0 +1,236 @@
+package molt
+
+import (
+	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+)
+
+func TestKeyParsingFormats(t *testing.T) {
+	pub, priv, err := GenerateKeypair()
+	if err != nil {
+		t.Fatalf("GenerateKeypair: %v", err)
+	}
+	pubPEM, err := EncodePublicKeyPEM(pub)
+	if err != nil {
+		t.Fatalf("EncodePublicKeyPEM: %v", err)
+	}
+	privPEM, err := EncodePrivateKeyPEM(priv)
+	if err != nil {
+		t.Fatalf("EncodePrivateKeyPEM: %v", err)
+	}
+
+	pubInputs := map[string]string{
+		"pem":    string(pubPEM),
+		"base64": EncodePublicKeyBase64(pub),
+		"hex":    hex.EncodeToString(pub),
+	}
+	for name, enc := range pubInputs {
+		t.Run("pub_"+name, func(t *testing.T) {
+			pk, err := ParsePublicKey("k1", enc)
+			if err != nil {
+				t.Fatalf("ParsePublicKey(%s): %v", name, err)
+			}
+			if !pk.Key.Equal(pub) {
+				t.Fatalf("parsed public key mismatch")
+			}
+		})
+	}
+
+	privInputs := map[string]string{
+		"pem":      string(privPEM),
+		"base64":   EncodePrivateKeyBase64(priv),
+		"hex":      hex.EncodeToString(priv),
+		"seed_hex": hex.EncodeToString(priv.Seed()),
+		"seed_b64": EncodePublicKeyBase64(ed25519.PublicKey(priv.Seed())),
+	}
+	for name, enc := range privInputs {
+		t.Run("priv_"+name, func(t *testing.T) {
+			got, err := ParsePrivateKey(enc)
+			if err != nil {
+				t.Fatalf("ParsePrivateKey(%s): %v", name, err)
+			}
+			if !got.Equal(priv) {
+				t.Fatalf("parsed private key mismatch")
+			}
+		})
+	}
+}
+
+func TestVerifierFailClosedAndRotation(t *testing.T) {
+	rootPub, rootPriv, err := GenerateKeypair()
+	if err != nil {
+		t.Fatalf("root keygen: %v", err)
+	}
+	ciPub, ciPriv, err := GenerateKeypair()
+	if err != nil {
+		t.Fatalf("ci keygen: %v", err)
+	}
+	oldPub, oldPriv, err := GenerateKeypair()
+	if err != nil {
+		t.Fatalf("old keygen: %v", err)
+	}
+	unknownPub, unknownPriv, err := GenerateKeypair()
+	if err != nil {
+		t.Fatalf("unknown keygen: %v", err)
+	}
+	_ = unknownPub
+
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	payload := []byte("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  app_1.0.0_linux_amd64.tar.gz\n")
+
+	keysDoc := SigningKeysDoc{
+		Version: 1,
+		Keys: []SigningKeyEntry{
+			{
+				KID:       "ci-2026-q2",
+				Pub:       EncodePublicKeyBase64(ciPub),
+				NotBefore: now.Add(-24 * time.Hour).Format(time.RFC3339),
+				NotAfter:  now.Add(24 * time.Hour).Format(time.RFC3339),
+			},
+			{
+				KID:       "ci-expired",
+				Pub:       EncodePublicKeyBase64(oldPub),
+				NotBefore: now.Add(-72 * time.Hour).Format(time.RFC3339),
+				NotAfter:  now.Add(-1 * time.Hour).Format(time.RFC3339),
+			},
+		},
+		RevokedKIDs: []string{"revoked-kid"},
+	}
+	keysDocBytes, err := json.Marshal(keysDoc)
+	if err != nil {
+		t.Fatalf("marshal keys doc: %v", err)
+	}
+	keysDocSig, err := Sign(rootPriv, "root-1", keysDocBytes)
+	if err != nil {
+		t.Fatalf("sign keys doc: %v", err)
+	}
+
+	v := &Verifier{
+		PublicKeys: []PublicKey{
+			{KID: "revoked-kid", Key: oldPub},
+			{KID: "pinned-1", Key: oldPub},
+		},
+		RootKeys: []PublicKey{{KID: "root-1", Key: rootPub}},
+		Now:      func() time.Time { return now },
+	}
+
+	t.Run("missing signature fails closed", func(t *testing.T) {
+		_, err := v.Verify(payload, nil, nil, nil)
+		if !errors.Is(err, ErrSignatureMissing) {
+			t.Fatalf("got err=%v, want ErrSignatureMissing", err)
+		}
+	})
+
+	t.Run("malformed signature fails closed", func(t *testing.T) {
+		_, err := v.Verify(payload, []byte("{not-json"), nil, nil)
+		if !errors.Is(err, ErrSignatureInvalid) {
+			t.Fatalf("got err=%v, want ErrSignatureInvalid", err)
+		}
+	})
+
+	t.Run("valid root-to-CI rotation succeeds", func(t *testing.T) {
+		sig, err := Sign(ciPriv, "ci-2026-q2", payload)
+		if err != nil {
+			t.Fatalf("Sign: %v", err)
+		}
+		kid, err := v.Verify(payload, sig, keysDocBytes, keysDocSig)
+		if err != nil {
+			t.Fatalf("Verify: %v", err)
+		}
+		if kid != "ci-2026-q2" {
+			t.Fatalf("kid = %q, want ci-2026-q2", kid)
+		}
+	})
+
+	t.Run("1-byte tampered payload fails", func(t *testing.T) {
+		sig, err := Sign(ciPriv, "ci-2026-q2", payload)
+		if err != nil {
+			t.Fatalf("Sign: %v", err)
+		}
+		tampered := append([]byte(nil), payload...)
+		tampered[0] ^= 0x01
+		_, err = v.Verify(tampered, sig, keysDocBytes, keysDocSig)
+		if !errors.Is(err, ErrSignatureInvalid) {
+			t.Fatalf("got err=%v, want ErrSignatureInvalid", err)
+		}
+	})
+
+	t.Run("unknown kid fails", func(t *testing.T) {
+		sig, err := Sign(unknownPriv, "unknown-kid", payload)
+		if err != nil {
+			t.Fatalf("Sign: %v", err)
+		}
+		_, err = v.Verify(payload, sig, keysDocBytes, keysDocSig)
+		if !errors.Is(err, ErrKeyUnknown) {
+			t.Fatalf("got err=%v, want ErrKeyUnknown", err)
+		}
+	})
+
+	t.Run("expired CI key fails", func(t *testing.T) {
+		sig, err := Sign(oldPriv, "ci-expired", payload)
+		if err != nil {
+			t.Fatalf("Sign: %v", err)
+		}
+		_, err = v.Verify(payload, sig, keysDocBytes, keysDocSig)
+		if !errors.Is(err, ErrKeyExpired) {
+			t.Fatalf("got err=%v, want ErrKeyExpired", err)
+		}
+	})
+
+	t.Run("not-yet-valid CI key fails", func(t *testing.T) {
+		earlyVerifier := &Verifier{
+			RootKeys: []PublicKey{{KID: "root-1", Key: rootPub}},
+			Now:      func() time.Time { return now.Add(-48 * time.Hour) },
+		}
+		sig, err := Sign(ciPriv, "ci-2026-q2", payload)
+		if err != nil {
+			t.Fatalf("Sign: %v", err)
+		}
+		_, err = earlyVerifier.Verify(payload, sig, keysDocBytes, keysDocSig)
+		if !errors.Is(err, ErrKeyExpired) {
+			t.Fatalf("got err=%v, want ErrKeyExpired", err)
+		}
+	})
+
+	t.Run("revoked kid fails even if pinned in PublicKeys", func(t *testing.T) {
+		sig, err := Sign(oldPriv, "revoked-kid", payload)
+		if err != nil {
+			t.Fatalf("Sign: %v", err)
+		}
+		_, err = v.Verify(payload, sig, keysDocBytes, keysDocSig)
+		if !errors.Is(err, ErrKeyRevoked) {
+			t.Fatalf("got err=%v, want ErrKeyRevoked", err)
+		}
+	})
+
+	t.Run("tampered signing-keys.json fails root verification", func(t *testing.T) {
+		sig, err := Sign(ciPriv, "ci-2026-q2", payload)
+		if err != nil {
+			t.Fatalf("Sign: %v", err)
+		}
+		tamperedDoc := append([]byte(nil), keysDocBytes...)
+		tamperedDoc[len(tamperedDoc)-1] = ' '
+		_, err = v.Verify(payload, sig, tamperedDoc, keysDocSig)
+		if !errors.Is(err, ErrSignatureInvalid) {
+			t.Fatalf("got err=%v, want ErrSignatureInvalid", err)
+		}
+	})
+
+	t.Run("domain separation prevents raw Ed25519 signature reuse", func(t *testing.T) {
+		// Sign payload WITHOUT DomainSeparator and verify rejection.
+		rawSig := ed25519.Sign(oldPriv, payload)
+		rawDoc, _ := json.Marshal(Signature{
+			Version: 1,
+			KID:     "pinned-1",
+			Sig:     EncodePublicKeyBase64(ed25519.PublicKey(rawSig)),
+		})
+		_, err := v.Verify(payload, rawDoc, nil, nil)
+		if !errors.Is(err, ErrSignatureInvalid) {
+			t.Fatalf("got err=%v, want ErrSignatureInvalid", err)
+		}
+	})
+}

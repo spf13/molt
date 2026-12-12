@@ -1,0 +1,179 @@
+package molt
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func writeTarGz(t *testing.T, path string, entries []struct {
+	hdr  *tar.Header
+	body []byte
+}) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create tar.gz: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	gz := gzip.NewWriter(f)
+	tw := tar.NewWriter(gz)
+	for _, e := range entries {
+		if err := tw.WriteHeader(e.hdr); err != nil {
+			t.Fatalf("write tar header: %v", err)
+		}
+		if len(e.body) > 0 {
+			if _, err := tw.Write(e.body); err != nil {
+				t.Fatalf("write tar body: %v", err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar: %v", err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatalf("close gzip: %v", err)
+	}
+}
+
+func writeZip(t *testing.T, path string, entries []struct {
+	name string
+	mode os.FileMode
+	body []byte
+}) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create zip: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	zw := zip.NewWriter(f)
+	for _, e := range entries {
+		hdr := &zip.FileHeader{Name: e.name, Method: zip.Deflate}
+		if e.mode != 0 {
+			hdr.SetMode(e.mode)
+		}
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatalf("create zip entry: %v", err)
+		}
+		if _, err := w.Write(e.body); err != nil {
+			t.Fatalf("write zip entry: %v", err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close zip: %v", err)
+	}
+}
+
+func TestArchiveSafetyRejections(t *testing.T) {
+	t.Run("zip-slip ../escape refused", func(t *testing.T) {
+		tmp := t.TempDir()
+		zpath := filepath.Join(tmp, "evil.zip")
+		writeZip(t, zpath, []struct {
+			name string
+			mode os.FileMode
+			body []byte
+		}{
+			{name: "../escape", mode: 0o755, body: []byte("pwn")},
+		})
+		_, err := Extract(zpath, filepath.Join(tmp, "out"), AssetFormatZip, "app", 1<<20)
+		if !errors.Is(err, ErrUnsafeArchivePath) {
+			t.Fatalf("got err=%v, want ErrUnsafeArchivePath", err)
+		}
+	})
+
+	t.Run("zip escaping symlink refused", func(t *testing.T) {
+		tmp := t.TempDir()
+		zpath := filepath.Join(tmp, "evil-sym.zip")
+		writeZip(t, zpath, []struct {
+			name string
+			mode os.FileMode
+			body []byte
+		}{
+			{name: "link", mode: os.ModeSymlink | 0o777, body: []byte("../../etc/passwd")},
+		})
+		_, err := Extract(zpath, filepath.Join(tmp, "out"), AssetFormatZip, "app", 1<<20)
+		if !errors.Is(err, ErrUnsafeArchivePath) {
+			t.Fatalf("got err=%v, want ErrUnsafeArchivePath", err)
+		}
+	})
+
+	t.Run("tar absolute path /tmp/evil refused", func(t *testing.T) {
+		tmp := t.TempDir()
+		tpath := filepath.Join(tmp, "abs.tar.gz")
+		body := []byte("evil")
+		writeTarGz(t, tpath, []struct {
+			hdr  *tar.Header
+			body []byte
+		}{
+			{
+				hdr:  &tar.Header{Name: "/tmp/evil", Mode: 0o755, Size: int64(len(body)), Typeflag: tar.TypeReg},
+				body: body,
+			},
+		})
+		_, err := Extract(tpath, filepath.Join(tmp, "out"), AssetFormatTarGz, "evil", 1<<20)
+		if !errors.Is(err, ErrUnsafeArchivePath) {
+			t.Fatalf("got err=%v, want ErrUnsafeArchivePath", err)
+		}
+	})
+
+	t.Run("tar escaping symlink refused", func(t *testing.T) {
+		tmp := t.TempDir()
+		tpath := filepath.Join(tmp, "sym.tar.gz")
+		writeTarGz(t, tpath, []struct {
+			hdr  *tar.Header
+			body []byte
+		}{
+			{
+				hdr: &tar.Header{Name: "bin/escape", Typeflag: tar.TypeSymlink, Linkname: "../../outside"},
+			},
+		})
+		_, err := Extract(tpath, filepath.Join(tmp, "out"), AssetFormatTarGz, "app", 1<<20)
+		if !errors.Is(err, ErrUnsafeArchivePath) {
+			t.Fatalf("got err=%v, want ErrUnsafeArchivePath", err)
+		}
+	})
+
+	t.Run("tar MaxExtractBytes exceeded", func(t *testing.T) {
+		tmp := t.TempDir()
+		tpath := filepath.Join(tmp, "big.tar.gz")
+		body := bytes.Repeat([]byte("A"), 4096)
+		writeTarGz(t, tpath, []struct {
+			hdr  *tar.Header
+			body []byte
+		}{
+			{
+				hdr:  &tar.Header{Name: "app", Mode: 0o755, Size: int64(len(body)), Typeflag: tar.TypeReg},
+				body: body,
+			},
+		})
+		_, err := Extract(tpath, filepath.Join(tmp, "out"), AssetFormatTarGz, "app", 1024)
+		if !errors.Is(err, ErrExtractTooLarge) {
+			t.Fatalf("got err=%v, want ErrExtractTooLarge", err)
+		}
+	})
+
+	t.Run("zip MaxExtractBytes exceeded", func(t *testing.T) {
+		tmp := t.TempDir()
+		zpath := filepath.Join(tmp, "big.zip")
+		writeZip(t, zpath, []struct {
+			name string
+			mode os.FileMode
+			body []byte
+		}{
+			{name: "app", mode: 0o755, body: bytes.Repeat([]byte("Z"), 4096)},
+		})
+		_, err := Extract(zpath, filepath.Join(tmp, "out"), AssetFormatZip, "app", 1024)
+		if !errors.Is(err, ErrExtractTooLarge) {
+			t.Fatalf("got err=%v, want ErrExtractTooLarge", err)
+		}
+	})
+}

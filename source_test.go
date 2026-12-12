@@ -1,0 +1,255 @@
+package molt
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+)
+
+func TestGitHubSourceETagAndTokenSecurity(t *testing.T) {
+	const wantETag = `"etag-v0.2.0"`
+	var gotAuth atomic.Value
+	var gotIfNoneMatch atomic.Value
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth.Store(r.Header.Get("Authorization"))
+		gotIfNoneMatch.Store(r.Header.Get("If-None-Match"))
+
+		if r.URL.Path != "/repos/acme/tool/releases/latest" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("If-None-Match") == wantETag {
+			w.Header().Set("ETag", wantETag)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", wantETag)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": "v0.2.0",
+			"body":     "release notes",
+			"html_url": "https://github.com/acme/tool/releases/tag/v0.2.0",
+			"assets": []map[string]any{
+				{"name": "tool_0.2.0_linux_x86_64.tar.gz", "browser_download_url": "https://example.com/linux.tar.gz"},
+				{"name": "tool_0.2.0_macos_aarch64.tar.gz", "browser_download_url": "https://example.com/macos.tar.gz"},
+				{"name": "tool_0.2.0_windows_amd64.zip", "browser_download_url": "https://example.com/windows.zip"},
+				{"name": "checksums.txt", "browser_download_url": "https://example.com/checksums.txt"},
+				{"name": "checksums.txt.sig", "browser_download_url": "https://example.com/checksums.txt.sig"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	src, err := NewGitHubSource(GitHubConfig{
+		Owner:      "acme",
+		Repo:       "tool",
+		BaseURL:    srv.URL,
+		Token:      "secret-token",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewGitHubSource: %v", err)
+	}
+
+	rel, err := src.Latest(t.Context(), CheckRequest{})
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if rel.NotModified {
+		t.Fatalf("first call unexpectedly NotModified")
+	}
+	if rel.Version.String() != "v0.2.0" {
+		t.Fatalf("Version = %s, want v0.2.0", rel.Version)
+	}
+	if rel.ETag != wantETag {
+		t.Fatalf("ETag = %q, want %q", rel.ETag, wantETag)
+	}
+	if gotAuth.Load() != "Bearer secret-token" {
+		t.Fatalf("Authorization over HTTPS = %v, want Bearer secret-token", gotAuth.Load())
+	}
+	if rel.ChecksumsAsset == nil || rel.SignatureAsset == nil {
+		t.Fatalf("expected ChecksumsAsset and SignatureAsset to be populated")
+	}
+
+	// Second call with ETag -> 304 Not Modified.
+	rel304, err := src.Latest(t.Context(), CheckRequest{ETag: wantETag})
+	if err != nil {
+		t.Fatalf("Latest(ETag): %v", err)
+	}
+	if !rel304.NotModified {
+		t.Fatalf("expected NotModified=true on 304")
+	}
+	if gotIfNoneMatch.Load() != wantETag {
+		t.Fatalf("If-None-Match = %v, want %q", gotIfNoneMatch.Load(), wantETag)
+	}
+}
+
+func TestPlainHTTPRefusedAndTokenNeverSentOverHTTP(t *testing.T) {
+	var seenAuth string
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": "v0.2.0",
+			"assets":   []map[string]any{},
+		})
+	}))
+	defer plainSrv.Close()
+
+	// Default rejects plain http://
+	if _, err := NewGitHubSource(GitHubConfig{
+		Owner:   "acme",
+		Repo:    "tool",
+		BaseURL: plainSrv.URL,
+	}); !errors.Is(err, ErrInsecureURL) {
+		t.Fatalf("NewGitHubSource(http) err = %v, want ErrInsecureURL", err)
+	}
+
+	if _, err := NewManifestSource(ManifestConfig{
+		URL: plainSrv.URL + "/manifest.json",
+	}); !errors.Is(err, ErrInsecureURL) {
+		t.Fatalf("NewManifestSource(http) err = %v, want ErrInsecureURL", err)
+	}
+
+	// Even with AllowInsecureHTTP: true, Token must NEVER be sent over plain HTTP.
+	src, err := NewGitHubSource(GitHubConfig{
+		Owner:             "acme",
+		Repo:              "tool",
+		BaseURL:           plainSrv.URL,
+		Token:             "must-not-leak",
+		AllowInsecureHTTP: true,
+		HTTPClient:        plainSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewGitHubSource(AllowInsecureHTTP): %v", err)
+	}
+	if _, err := src.Latest(t.Context(), CheckRequest{}); err != nil {
+		t.Fatalf("Latest(AllowInsecureHTTP): %v", err)
+	}
+	if seenAuth != "" {
+		t.Fatalf("Authorization leaked over plain HTTP: %q", seenAuth)
+	}
+
+	// HTTPS -> HTTP redirect must be refused when AllowInsecureHTTP is false.
+	redirectSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plainSrv.URL+"/repos/acme/tool/releases/latest", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	redirSrc, err := NewGitHubSource(GitHubConfig{
+		Owner:      "acme",
+		Repo:       "tool",
+		BaseURL:    redirectSrv.URL,
+		HTTPClient: redirectSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewGitHubSource(redirect): %v", err)
+	}
+	if _, err := redirSrc.Latest(t.Context(), CheckRequest{}); !errors.Is(err, ErrInsecureURL) {
+		t.Fatalf("HTTPS->HTTP redirect err = %v, want ErrInsecureURL", err)
+	}
+}
+
+func TestMatchAssetOSArch(t *testing.T) {
+	assets := []Asset{
+		{Name: "app_1.0.0_darwin_arm64.tar.gz", URL: "https://example.com/1"},
+		{Name: "app_1.0.0_macos_universal.tar.gz", URL: "https://example.com/2"},
+		{Name: "app_1.0.0_linux_x86_64.tar.gz", URL: "https://example.com/3"},
+		{Name: "app_1.0.0_linux_aarch64.tar.gz", URL: "https://example.com/4"},
+		{Name: "app_1.0.0_windows_amd64.zip", URL: "https://example.com/5"},
+		{Name: "checksums.txt", URL: "https://example.com/cs", Kind: AssetKindChecksum},
+		{Name: "checksums.txt.sig", URL: "https://example.com/sig", Kind: AssetKindSig},
+	}
+
+	tests := []struct {
+		goos, goarch string
+		wantName     string
+	}{
+		{"darwin", "arm64", "app_1.0.0_darwin_arm64.tar.gz"},
+		{"darwin", "amd64", "app_1.0.0_macos_universal.tar.gz"},
+		{"linux", "amd64", "app_1.0.0_linux_x86_64.tar.gz"},
+		{"linux", "arm64", "app_1.0.0_linux_aarch64.tar.gz"},
+		{"windows", "amd64", "app_1.0.0_windows_amd64.zip"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			got, err := MatchAsset(assets, tc.goos, tc.goarch, "app")
+			if err != nil {
+				t.Fatalf("MatchAsset(%s/%s): %v", tc.goos, tc.goarch, err)
+			}
+			if got.Name != tc.wantName {
+				t.Fatalf("got %q, want %q", got.Name, tc.wantName)
+			}
+		})
+	}
+
+	// Ensure "darwin" asset never matches "windows".
+	onlyDarwin := []Asset{{Name: "app_1.0.0_darwin_amd64.tar.gz", URL: "https://example.com/d"}}
+	if _, err := MatchAsset(onlyDarwin, "windows", "amd64", "app"); !errors.Is(err, ErrNoMatchingAsset) {
+		t.Fatalf("expected ErrNoMatchingAsset for windows against darwin asset, got %v", err)
+	}
+}
+
+func TestManifestSourceHeaderFuncAndETag(t *testing.T) {
+	const wantETag = `"manifest-v2"`
+	var seenBearer, seenCustom atomic.Value
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenBearer.Store(r.Header.Get("Authorization"))
+		seenCustom.Store(r.Header.Get("X-Channel"))
+		if r.Header.Get("If-None-Match") == wantETag {
+			w.Header().Set("ETag", wantETag)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", wantETag)
+		_ = json.NewEncoder(w).Encode(Manifest{
+			Version:         "v0.3.0",
+			UpgradeRequired: true,
+			Assets: []Asset{
+				{Name: "tool_linux_amd64.tar.gz", URL: "https://example.com/tool.tar.gz", SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	src, err := NewManifestSource(ManifestConfig{
+		URL:        srv.URL + "/manifest.json",
+		HTTPClient: srv.Client(),
+		HeaderFunc: func(ctx context.Context) (http.Header, error) {
+			h := make(http.Header)
+			h.Set("Authorization", "Bearer custom-license-token")
+			h.Set("X-Channel", "stable")
+			return h, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManifestSource: %v", err)
+	}
+
+	rel, err := src.Latest(t.Context(), CheckRequest{})
+	if err != nil {
+		t.Fatalf("Latest: %v", err)
+	}
+	if rel.Version.String() != "v0.3.0" || !rel.UpgradeRequired {
+		t.Fatalf("unexpected release: %+v", rel)
+	}
+	if len(rel.ManifestBytes) == 0 {
+		t.Fatalf("expected ManifestBytes to be captured for signature verification")
+	}
+	if seenBearer.Load() != "Bearer custom-license-token" || seenCustom.Load() != "stable" {
+		t.Fatalf("headers not forwarded: auth=%v custom=%v", seenBearer.Load(), seenCustom.Load())
+	}
+
+	rel304, err := src.Latest(t.Context(), CheckRequest{ETag: wantETag})
+	if err != nil {
+		t.Fatalf("Latest(ETag): %v", err)
+	}
+	if !rel304.NotModified {
+		t.Fatalf("expected 304 NotModified")
+	}
+}

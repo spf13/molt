@@ -266,12 +266,16 @@ func TestMSIApplier_DetachedHelperGenerationAndPathValidation(t *testing.T) {
 			t.Fatalf("unexpected detachRunner args: %v", detachArgs)
 		}
 
-		// Verify generated helper script waits for all PIDs (including current PID),
-		// runs msiexec.exe /i "<stagedMSI>" /qn /norestart, relaunches GUI, and cleans up.
+		// Verify generated helper script waits for all PIDs with per-PID deadlines,
+		// aborts without running msiexec if a PID survives its deadline, runs
+		// msiexec.exe /i "<stagedMSI>" /qn /norestart, relaunches GUI, and cleans up.
 		for _, wantSubstr := range []string{
 			"$waitPids = @(4321, 9876, 5555)",
-			"[DateTime]::UtcNow.AddSeconds(45)",
+			"$waitSeconds = 45",
+			"$pidDeadline = [DateTime]::UtcNow.AddSeconds($waitSeconds)",
 			"Get-Process -Id $targetPid -ErrorAction SilentlyContinue",
+			"if ($null -ne (Get-Process -Id $targetPid -ErrorAction SilentlyContinue))",
+			"exit 1",
 			"Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', ('\"' + $msiPath + '\"'), '/qn', '/norestart') -Wait -NoNewWindow -PassThru",
 			"if ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010)",
 			"Start-Process -FilePath '" + relaunchExe + "'",
@@ -279,6 +283,64 @@ func TestMSIApplier_DetachedHelperGenerationAndPathValidation(t *testing.T) {
 		} {
 			if !strings.Contains(scriptContents, wantSubstr) {
 				t.Fatalf("generated script missing %q:\n%s", wantSubstr, scriptContents)
+			}
+		}
+		exitIdx := strings.Index(scriptContents, "exit 1")
+		msiIdx := strings.Index(scriptContents, "Start-Process -FilePath 'msiexec.exe'")
+		if exitIdx < 0 || msiIdx < 0 || exitIdx > msiIdx {
+			t.Fatalf("expected timeout abort (exit 1) BEFORE msiexec invocation:\n%s", scriptContents)
+		}
+	})
+
+	t.Run("Windows profile paths with apostrophes are accepted and safely escaped", func(t *testing.T) {
+		base := t.TempDir()
+		aposTemp := filepath.Join(base, "Users", "O'Brien", "Temp")
+		if err := os.MkdirAll(aposTemp, 0o755); err != nil {
+			t.Fatalf("mkdir apostrophe temp: %v", err)
+		}
+		msiPath := writeFakeMSI(t, aposTemp, "MyApp.msi")
+		relaunchExe := `C:\Users\O'Brien\AppData\Local\Programs\MyApp\MyApp.exe`
+		statusPath := filepath.Join(aposTemp, "msi-status.txt")
+
+		var verifyCmd, scriptContents string
+		a := &MSIApplier{
+			ExpectedPublisher: "Acme Corp",
+			WaitPIDs:          []int{9001},
+			RelaunchExe:       relaunchExe,
+			StatusPath:        statusPath,
+			TempDir:           aposTemp,
+			verifyRunner: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				verifyCmd = args[len(args)-1]
+				return []byte(`{"Status":"Valid","Thumbprint":"0123456789ABCDEF0123456789ABCDEF01234567","Subject":"CN=Acme Corp, C=US"}`), nil
+			},
+			detachRunner: func(_ context.Context, _ string, _ string, args ...string) error {
+				b, err := os.ReadFile(args[len(args)-1])
+				if err != nil {
+					return err
+				}
+				scriptContents = string(b)
+				return nil
+			},
+		}
+
+		if err := a.CanApply(t.Context(), Target{}); err != nil {
+			t.Fatalf("CanApply with apostrophe path: %v", err)
+		}
+		if err := a.Apply(t.Context(), StagedUpdate{FilePath: msiPath}); err != nil {
+			t.Fatalf("Apply with apostrophe path: %v", err)
+		}
+		if !strings.Contains(verifyCmd, "O''Brien") {
+			t.Fatalf("verify command did not double apostrophe for PowerShell literal: %s", verifyCmd)
+		}
+		for _, want := range []string{
+			"O''Brien",
+			`Start-Process -FilePath 'C:\Users\O''Brien\AppData\Local\Programs\MyApp\MyApp.exe'`,
+			"$statusPath = '",
+			`Set-Content -LiteralPath $statusPath -Value ("timeout pid=$targetPid")`,
+			`Set-Content -LiteralPath $statusPath -Value ("exit=" + $proc.ExitCode)`,
+		} {
+			if !strings.Contains(scriptContents, want) {
+				t.Fatalf("script missing %q:\n%s", want, scriptContents)
 			}
 		}
 	})

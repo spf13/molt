@@ -55,6 +55,11 @@ type MSIApplier struct {
 	// msiexec.exe completes successfully.
 	RelaunchExe string
 
+	// StatusPath is an optional path outside the helper temp directory where the
+	// detached helper records its outcome (e.g. "exit=0" or "timeout pid=1234")
+	// before cleaning up its temp files.
+	StatusPath string
+
 	// TempDir overrides os.TempDir() for staging the MSI copy and helper script.
 	TempDir string
 
@@ -66,7 +71,7 @@ type MSIApplier struct {
 
 func (a *MSIApplier) expectsRawArtifact() bool { return true }
 
-func (a *MSIApplier) matchAsset(assets []Asset, goos, goarch, binaryName string) (Asset, error) {
+func (a *MSIApplier) matchAsset(assets []Asset, goos, goarch, binaryName string, _ Target) (Asset, error) {
 	goos = strings.ToLower(strings.TrimSpace(goos))
 	goarch = strings.ToLower(strings.TrimSpace(goarch))
 	binLower := strings.ToLower(strings.TrimSpace(binaryName))
@@ -170,6 +175,11 @@ func (a *MSIApplier) CanApply(ctx context.Context, _ Target) error {
 			return fmt.Errorf("invalid RelaunchExe: %w", err)
 		}
 	}
+	if sp := strings.TrimSpace(a.StatusPath); sp != "" {
+		if err := validateSafePath(sp); err != nil {
+			return fmt.Errorf("invalid StatusPath: %w", err)
+		}
+	}
 	tempDir := a.tempDir()
 	if err := checkDirWritable(tempDir); err != nil {
 		return fmt.Errorf("%w: temp dir %s: %v", ErrNotWritable, tempDir, err)
@@ -208,6 +218,12 @@ func (a *MSIApplier) Apply(ctx context.Context, staged StagedUpdate) error {
 	if relaunchExe != "" {
 		if err := validateSafeExecutablePath(relaunchExe); err != nil {
 			return fmt.Errorf("invalid RelaunchExe: %w", err)
+		}
+	}
+	statusPath := strings.TrimSpace(a.StatusPath)
+	if statusPath != "" {
+		if err := validateSafePath(statusPath); err != nil {
+			return fmt.Errorf("invalid StatusPath: %w", err)
 		}
 	}
 
@@ -268,7 +284,7 @@ func (a *MSIApplier) Apply(ctx context.Context, staged StagedUpdate) error {
 		waitTimeout = defaultMSIWaitTimeout
 	}
 
-	script, err := buildMSIHelperScript(helperDir, stagedMSI, pids, waitTimeout, relaunchExe)
+	script, err := buildMSIHelperScript(helperDir, stagedMSI, pids, waitTimeout, relaunchExe, statusPath)
 	if err != nil {
 		return err
 	}
@@ -326,15 +342,15 @@ func (a *MSIApplier) verifyAuthenticode(ctx context.Context, msiPath string) err
 		return fmt.Errorf("%w: %v", ErrAuthenticodeInvalid, err)
 	}
 
-	// msiPath is strictly validated (no single quotes, control chars, or shell metacharacters).
-	// In PowerShell, single-quoted strings perform zero variable or escape expansion.
+	// msiPath is strictly validated (no control chars or shell metacharacters) and
+	// single-quoted with doubled apostrophes for PowerShell literal safety.
 	psCmd := fmt.Sprintf(
-		"$sig = Get-AuthenticodeSignature -LiteralPath '%s'; "+
+		"$sig = Get-AuthenticodeSignature -LiteralPath %s; "+
 			"$cert = $sig.SignerCertificate; "+
 			"$sha256 = ''; "+
 			"if ($null -ne $cert) { try { $sha256 = [string]$cert.GetCertHashString('SHA256') } catch { $sha256 = '' } }; "+
 			"[PSCustomObject]@{Status=[string]$sig.Status;StatusMessage=[string]$sig.StatusMessage;Thumbprint=if($null -ne $cert){[string]$cert.Thumbprint}else{''};ThumbprintSHA256=$sha256;Subject=if($null -ne $cert){[string]$cert.Subject}else{''}} | ConvertTo-Json -Compress",
-		msiPath,
+		psSingleQuote(msiPath),
 	)
 
 	out, err := a.runVerify(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", psCmd)
@@ -397,7 +413,11 @@ func (a *MSIApplier) collectWaitPIDs() []int {
 	return out
 }
 
-func buildMSIHelperScript(helperDir, msiPath string, waitPIDs []int, waitTimeout time.Duration, relaunchExe string) (string, error) {
+func psSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func buildMSIHelperScript(helperDir, msiPath string, waitPIDs []int, waitTimeout time.Duration, relaunchExe, statusPath string) (string, error) {
 	if err := validateSafePath(helperDir); err != nil {
 		return "", fmt.Errorf("invalid helperDir: %w", err)
 	}
@@ -407,6 +427,11 @@ func buildMSIHelperScript(helperDir, msiPath string, waitPIDs []int, waitTimeout
 	if relaunchExe != "" {
 		if err := validateSafeExecutablePath(relaunchExe); err != nil {
 			return "", fmt.Errorf("invalid relaunchExe: %w", err)
+		}
+	}
+	if statusPath != "" {
+		if err := validateSafePath(statusPath); err != nil {
+			return "", fmt.Errorf("invalid statusPath: %w", err)
 		}
 	}
 
@@ -424,24 +449,37 @@ func buildMSIHelperScript(helperDir, msiPath string, waitPIDs []int, waitTimeout
 
 	var b strings.Builder
 	b.WriteString("$ErrorActionPreference = 'Stop'\r\n")
-	fmt.Fprintf(&b, "$helperDir = '%s'\r\n", helperDir)
-	fmt.Fprintf(&b, "$msiPath = '%s'\r\n", msiPath)
+	fmt.Fprintf(&b, "$helperDir = %s\r\n", psSingleQuote(helperDir))
+	fmt.Fprintf(&b, "$msiPath = %s\r\n", psSingleQuote(msiPath))
 	fmt.Fprintf(&b, "$waitPids = @(%s)\r\n", strings.Join(pidElems, ", "))
-	fmt.Fprintf(&b, "$deadline = [DateTime]::UtcNow.AddSeconds(%d)\r\n", waitSecs)
+	fmt.Fprintf(&b, "$waitSeconds = %d\r\n", waitSecs)
+	if statusPath != "" {
+		fmt.Fprintf(&b, "$statusPath = %s\r\n", psSingleQuote(statusPath))
+	}
 	b.WriteString("try {\r\n")
 	if len(pidElems) > 0 {
 		b.WriteString("    foreach ($targetPid in $waitPids) {\r\n")
-		b.WriteString("        while ([DateTime]::UtcNow -lt $deadline) {\r\n")
+		b.WriteString("        $pidDeadline = [DateTime]::UtcNow.AddSeconds($waitSeconds)\r\n")
+		b.WriteString("        while ([DateTime]::UtcNow -lt $pidDeadline) {\r\n")
 		b.WriteString("            $p = Get-Process -Id $targetPid -ErrorAction SilentlyContinue\r\n")
 		b.WriteString("            if ($null -eq $p) { break }\r\n")
 		b.WriteString("            Start-Sleep -Milliseconds 250\r\n")
 		b.WriteString("        }\r\n")
+		b.WriteString("        if ($null -ne (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {\r\n")
+		if statusPath != "" {
+			b.WriteString("            Set-Content -LiteralPath $statusPath -Value (\"timeout pid=$targetPid\") -Encoding UTF8 -ErrorAction SilentlyContinue\r\n")
+		}
+		b.WriteString("            exit 1\r\n")
+		b.WriteString("        }\r\n")
 		b.WriteString("    }\r\n")
 	}
 	b.WriteString("    $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', ('\"' + $msiPath + '\"'), '/qn', '/norestart') -Wait -NoNewWindow -PassThru\r\n")
+	if statusPath != "" {
+		b.WriteString("    Set-Content -LiteralPath $statusPath -Value (\"exit=\" + $proc.ExitCode) -Encoding UTF8 -ErrorAction SilentlyContinue\r\n")
+	}
 	if relaunchExe != "" {
 		b.WriteString("    if ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010) {\r\n")
-		fmt.Fprintf(&b, "        Start-Process -FilePath '%s'\r\n", relaunchExe)
+		fmt.Fprintf(&b, "        Start-Process -FilePath %s\r\n", psSingleQuote(relaunchExe))
 		b.WriteString("    }\r\n")
 	}
 	b.WriteString("} finally {\r\n")
@@ -540,7 +578,7 @@ func validateSafePath(p string) error {
 			return fmt.Errorf("%w: control character in path %q", ErrUnsafeArchivePath, p)
 		}
 		switch c {
-		case '\'', '"', '`', '$', ';', '|', '&', '<', '>', '%', '*', '?', '{', '}':
+		case '"', '`', '$', ';', '|', '&', '<', '>', '%', '*', '?', '{', '}':
 			return fmt.Errorf("%w: unsafe character %q in path %q", ErrUnsafeArchivePath, c, p)
 		case ':':
 			// Allow ':' only as a Windows drive-letter prefix (e.g. C:\...).

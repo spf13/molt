@@ -302,6 +302,47 @@ func TestSafeHTTPClientDefaultTimeoutAndDownloadStreaming(t *testing.T) {
 	if got := safeDownloadClient(&http.Client{Timeout: 12 * time.Second}, false).Timeout; got != 12*time.Second {
 		t.Fatalf("safeDownloadClient(explicit 12s).Timeout = %v, want 12s", got)
 	}
+
+	// Behavior check: ManifestSource.Latest must enforce whole-request client timeout
+	// even after headers are flushed and the body stalls.
+	releaseStall := make(chan struct{})
+	stallSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-releaseStall
+	}))
+	defer func() {
+		close(releaseStall)
+		stallSrv.Close()
+	}()
+
+	// Default zero-timeout base client gets defaultHTTPTimeout on Latest client.
+	defaultSrc, err := NewManifestSource(ManifestConfig{
+		URL:        stallSrv.URL + "/manifest.json",
+		HTTPClient: stallSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewManifestSource(default): %v", err)
+	}
+	if defaultSrc.client.Timeout != defaultHTTPTimeout {
+		t.Fatalf("ManifestSource.client.Timeout = %v, want %v", defaultSrc.client.Timeout, defaultHTTPTimeout)
+	}
+
+	// With a short client timeout, Latest aborts when the server stalls mid-body.
+	shortClient := *stallSrv.Client()
+	shortClient.Timeout = 100 * time.Millisecond
+	shortSrc, err := NewManifestSource(ManifestConfig{
+		URL:        stallSrv.URL + "/manifest.json",
+		HTTPClient: &shortClient,
+	})
+	if err != nil {
+		t.Fatalf("NewManifestSource(short): %v", err)
+	}
+	if _, err := shortSrc.Latest(t.Context(), CheckRequest{}); err == nil {
+		t.Fatalf("ManifestSource.Latest unexpectedly succeeded against stalled body")
+	}
 }
 
 func TestGitHubSourceListPaginationLinkNext(t *testing.T) {

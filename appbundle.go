@@ -68,11 +68,30 @@ type AppBundleApplier struct {
 
 func (a *AppBundleApplier) expectsRawArtifact() bool { return true }
 
-func (a *AppBundleApplier) matchAsset(assets []Asset, goos, goarch, binaryName string) (Asset, error) {
+func (a *AppBundleApplier) matchAsset(assets []Asset, goos, goarch, binaryName string, target Target) (Asset, error) {
+	preferDMG := false
+	if a.AllowDMGFallback || a.OnNotWritable != nil {
+		if targetApp, err := a.resolveAppPath(target); err == nil {
+			if a.checkWritable(filepath.Dir(targetApp)) != nil {
+				preferDMG = true
+			}
+		}
+	}
+	if preferDMG {
+		if dmg, ok := matchDMGAsset(assets, goos, goarch, binaryName); ok {
+			return dmg, nil
+		}
+	}
 	if asset, err := MatchAsset(assets, goos, goarch, binaryName); err == nil {
 		return asset, nil
 	}
-	// Allow verified .dmg fallback assets when no .zip bundle asset matched.
+	if dmg, ok := matchDMGAsset(assets, goos, goarch, binaryName); ok {
+		return dmg, nil
+	}
+	return Asset{}, fmt.Errorf("%w: os=%s arch=%s", ErrNoMatchingAsset, goos, goarch)
+}
+
+func matchDMGAsset(assets []Asset, goos, goarch, binaryName string) (Asset, bool) {
 	goos = strings.ToLower(strings.TrimSpace(goos))
 	goarch = strings.ToLower(strings.TrimSpace(goarch))
 	binLower := strings.ToLower(strings.TrimSpace(binaryName))
@@ -114,10 +133,7 @@ func (a *AppBundleApplier) matchAsset(assets []Asset, goos, goarch, binaryName s
 			best = c
 		}
 	}
-	if bestScore >= 0 {
-		return best, nil
-	}
-	return Asset{}, fmt.Errorf("%w: os=%s arch=%s", ErrNoMatchingAsset, goos, goarch)
+	return best, bestScore >= 0
 }
 
 func (a *AppBundleApplier) isSupported() bool {
@@ -224,9 +240,22 @@ func (a *AppBundleApplier) Apply(ctx context.Context, staged StagedUpdate) error
 			return a.OnNotWritable(ctx, staged)
 		}
 		if strings.HasSuffix(strings.ToLower(staged.FilePath), ".dmg") {
-			out, err := a.run(ctx, "open", staged.FilePath)
+			openPath := staged.FilePath
+			// When invoked via Updater.Apply, staged.Dir is removed on return; copy the
+			// verified .dmg to a persistent temp file so Finder can mount it cleanly.
+			if staged.Dir != "" && filepath.Clean(filepath.Dir(staged.FilePath)) == filepath.Clean(staged.Dir) {
+				if persistDir, err := os.MkdirTemp("", "molt-dmg-*"); err == nil {
+					dst := filepath.Join(persistDir, sanitizeBaseName(staged.FilePath))
+					if copyErr := copyRegularFile(staged.FilePath, dst, 0o600); copyErr == nil {
+						openPath = dst
+					} else {
+						_ = os.RemoveAll(persistDir)
+					}
+				}
+			}
+			out, err := a.run(ctx, "open", openPath)
 			if err != nil {
-				return fmt.Errorf("opening fallback dmg %s: %w (%s)", staged.FilePath, err, strings.TrimSpace(string(out)))
+				return fmt.Errorf("opening fallback dmg %s: %w (%s)", openPath, err, strings.TrimSpace(string(out)))
 			}
 			return nil
 		}

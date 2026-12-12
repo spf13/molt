@@ -68,7 +68,7 @@ func (s *ManifestSource) Latest(ctx context.Context, req CheckRequest) (*Release
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.downloadClient.Do(httpReq)
+	resp, err := s.client.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("fetching manifest: %w", err)
 	}

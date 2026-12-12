@@ -593,3 +593,102 @@ func TestAppBundleApplier_EndToEndWithUpdaterAndSharedLock(t *testing.T) {
 		t.Fatalf("live .app marker = %q, want v2-updater", got)
 	}
 }
+
+func TestAppBundleApplier_DMGFallbackSelectedOverZipWhenNotWritable(t *testing.T) {
+	tmp := t.TempDir()
+	appPath := filepath.Join(tmp, "MyApp.app")
+	createFakeAppBundle(t, appPath, "v1")
+
+	pub, priv, err := GenerateKeypair()
+	if err != nil {
+		t.Fatalf("keygen: %v", err)
+	}
+	zipBytes := []byte("zip-bytes")
+	dmgBytes := []byte("dmg-bytes")
+	zipName := "MyApp_0.2.0_darwin_universal.zip"
+	dmgName := "MyApp_0.2.0_darwin_universal.dmg"
+	cs := fmt.Sprintf("%s  %s\n%s  %s\n", SHA256Bytes(zipBytes), zipName, SHA256Bytes(dmgBytes), dmgName)
+	sig, err := Sign(priv, "ci-1", []byte(cs))
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+
+	var srv *httptest.Server
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/myapp/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v0.2.0",
+				"assets": []map[string]any{
+					{"name": zipName, "browser_download_url": srv.URL + "/dl/" + zipName},
+					{"name": dmgName, "browser_download_url": srv.URL + "/dl/" + dmgName},
+					{"name": "checksums.txt", "browser_download_url": srv.URL + "/dl/checksums.txt"},
+					{"name": "checksums.txt.sig", "browser_download_url": srv.URL + "/dl/checksums.txt.sig"},
+				},
+			})
+		case "/dl/" + zipName:
+			_, _ = w.Write(zipBytes)
+		case "/dl/" + dmgName:
+			_, _ = w.Write(dmgBytes)
+		case "/dl/checksums.txt":
+			_, _ = w.Write([]byte(cs))
+		case "/dl/checksums.txt.sig":
+			_, _ = w.Write(sig)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	src, err := NewGitHubSource(GitHubConfig{
+		Owner: "acme", Repo: "myapp", BaseURL: srv.URL, HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewGitHubSource: %v", err)
+	}
+
+	var openedPath string
+	applier := &AppBundleApplier{
+		AppPath:          appPath,
+		TeamID:           "TEAM998877",
+		AllowDMGFallback: true,
+		writableFn:       func(string) error { return errors.New("read-only /Applications") },
+		runner: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name != "open" || len(args) != 1 {
+				return nil, fmt.Errorf("unexpected command %s %v", name, args)
+			}
+			openedPath = args[0]
+			return nil, nil
+		},
+	}
+
+	u, err := New(Config{
+		AppName:        "MyApp",
+		CurrentVersion: "v0.1.0",
+		Source:         src,
+		Applier:        applier,
+		PublicKeys:     []PublicKey{{KID: "ci-1", Key: pub}},
+		ExecutablePath: filepath.Join(appPath, "Contents", "MacOS", "mycli"),
+		GOOS:           "darwin",
+		GOARCH:         "arm64",
+		detectFn:       func(string) ManagerInfo { return ManagerInfo{Kind: ManagerNone} },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	res, err := u.Apply(t.Context())
+	if err != nil {
+		t.Fatalf("Updater.Apply(.dmg fallback): %v", err)
+	}
+	if res.Asset.Name != dmgName {
+		t.Fatalf("selected asset = %q, want %q", res.Asset.Name, dmgName)
+	}
+	if openedPath == "" || !strings.HasSuffix(openedPath, ".dmg") {
+		t.Fatalf("open was not invoked with .dmg path: %q", openedPath)
+	}
+	defer func() { _ = os.RemoveAll(filepath.Dir(openedPath)) }()
+	if gotBytes, err := os.ReadFile(openedPath); err != nil || string(gotBytes) != string(dmgBytes) {
+		t.Fatalf("persisted .dmg %s unreadable after Updater.Apply returned: err=%v", openedPath, err)
+	}
+}

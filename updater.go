@@ -244,7 +244,7 @@ func (u *Updater) checkWithContext(ctx context.Context, etag string, target Targ
 	if binName == "" {
 		binName = target.AppName
 	}
-	if asset, err := u.matchAsset(rel.Assets, binName); err == nil {
+	if asset, err := u.matchAsset(rel.Assets, binName, target); err == nil {
 		res.Asset = &asset
 	}
 	return res, nil
@@ -255,12 +255,12 @@ type rawArtifactApplier interface {
 }
 
 type assetMatcherApplier interface {
-	matchAsset(assets []Asset, goos, goarch, binaryName string) (Asset, error)
+	matchAsset(assets []Asset, goos, goarch, binaryName string, target Target) (Asset, error)
 }
 
-func (u *Updater) matchAsset(assets []Asset, binName string) (Asset, error) {
+func (u *Updater) matchAsset(assets []Asset, binName string, target Target) (Asset, error) {
 	if matcher, ok := u.applier.(assetMatcherApplier); ok {
-		return matcher.matchAsset(assets, u.goos, u.goarch, binName)
+		return matcher.matchAsset(assets, u.goos, u.goarch, binName, target)
 	}
 	return MatchAsset(assets, u.goos, u.goarch, binName)
 }
@@ -384,7 +384,7 @@ func (u *Updater) Apply(ctx context.Context) (*ApplyResult, error) {
 	if binName == "" {
 		binName = target.AppName
 	}
-	asset, err := u.matchAsset(rel.Assets, binName)
+	asset, err := u.matchAsset(rel.Assets, binName, target)
 	if err != nil {
 		return nil, err
 	}

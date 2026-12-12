@@ -192,6 +192,30 @@ func TestMatchAssetOSArch(t *testing.T) {
 	if _, err := MatchAsset(onlyDarwin, "windows", "amd64", "app"); !errors.Is(err, ErrNoMatchingAsset) {
 		t.Fatalf("expected ErrNoMatchingAsset for windows against darwin asset, got %v", err)
 	}
+
+	// Ensure unsupported archive formats (.tar.xz, .gz, .bz2, .7z, .tar.zst) are never
+	// misclassified as raw binaries and copied over the user's executable.
+	unsupported := []Asset{
+		{Name: "app_1.0.0_linux_amd64.tar.xz", URL: "https://example.com/1"},
+		{Name: "app_1.0.0_linux_amd64.gz", URL: "https://example.com/2"},
+		{Name: "app_1.0.0_linux_amd64.tar.zst", URL: "https://example.com/3"},
+		{Name: "app_1.0.0_linux_amd64.7z", URL: "https://example.com/4"},
+	}
+	if _, err := MatchAsset(unsupported, "linux", "amd64", "app"); !errors.Is(err, ErrNoMatchingAsset) {
+		t.Fatalf("expected ErrNoMatchingAsset for unsupported archive suffixes, got %v", err)
+	}
+
+	// Extensionless raw binaries and .exe must still match.
+	rawAssets := []Asset{
+		{Name: "app_linux_amd64", URL: "https://example.com/raw"},
+		{Name: "app_windows_amd64.exe", URL: "https://example.com/win.exe"},
+	}
+	if got, err := MatchAsset(rawAssets, "linux", "amd64", "app"); err != nil || got.Format != AssetFormatRaw {
+		t.Fatalf("raw linux binary match failed: got=%+v err=%v", got, err)
+	}
+	if got, err := MatchAsset(rawAssets, "windows", "amd64", "app"); err != nil || got.Format != AssetFormatRaw {
+		t.Fatalf("raw windows .exe match failed: got=%+v err=%v", got, err)
+	}
 }
 
 func TestManifestSourceHeaderFuncAndETag(t *testing.T) {

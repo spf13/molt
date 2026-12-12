@@ -190,13 +190,12 @@ func (u *Updater) checkManagerGuard(mgr ManagerInfo) error {
 // Check queries the configured Source for the latest release and returns update availability,
 // package-manager status, and anti-downgrade classification without modifying disk state.
 func (u *Updater) Check(ctx context.Context) (*CheckResult, error) {
-	return u.checkWithETag(ctx, "")
-}
-
-func (u *Updater) checkWithETag(ctx context.Context, etag string) (*CheckResult, error) {
 	target, _ := u.resolveTarget()
 	mgr := u.detectManager(target.ExecutablePath)
+	return u.checkWithContext(ctx, "", target, mgr)
+}
 
+func (u *Updater) checkWithContext(ctx context.Context, etag string, target Target, mgr ManagerInfo) (*CheckResult, error) {
 	rel, err := u.cfg.Source.Latest(ctx, CheckRequest{
 		Current:       u.current,
 		GOOS:          u.goos,
@@ -252,7 +251,7 @@ func (u *Updater) Plan(ctx context.Context) (*Plan, error) {
 	}
 	mgr := u.detectManager(target.ExecutablePath)
 
-	check, err := u.Check(ctx)
+	check, err := u.checkWithContext(ctx, "", target, mgr)
 	if err != nil {
 		return nil, err
 	}
@@ -639,19 +638,20 @@ func (u *Updater) CheckCached(ctx context.Context) (*CheckResult, error) {
 		getenv = os.Getenv
 	}
 
-	target, _ := u.resolveTarget()
-	mgr := u.detectManager(target.ExecutablePath)
-
 	res := &CheckResult{
 		Current:           u.current,
-		Manager:           mgr,
 		SignatureRequired: !u.cfg.InsecureSkipVerifySignature,
 		FromCache:         true,
 	}
 
+	// Evaluate suppression before resolving target or running manager probes.
 	if ShouldSkipCheck(u.cfg.AppName, u.cfg.CurrentVersion, isTTY, getenv) {
 		return res, nil
 	}
+
+	target, _ := u.resolveTarget()
+	mgr := u.detectManager(target.ExecutablePath)
+	res.Manager = mgr
 
 	cachePath, err := resolveCacheFilePath(u.cfg.AppName, u.cfg.CacheDir)
 	if err != nil {
@@ -690,7 +690,7 @@ func (u *Updater) CheckCached(ctx context.Context) (*CheckResult, error) {
 			refreshCtx, cancel := context.WithTimeout(bgCtx, u.cfg.RefreshTimeout)
 			defer cancel()
 
-			fresh, err := u.checkWithETag(refreshCtx, prevETag)
+			fresh, err := u.checkWithContext(refreshCtx, prevETag, target, mgr)
 			if err != nil {
 				return
 			}

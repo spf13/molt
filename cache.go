@@ -24,7 +24,8 @@ type CacheEntry struct {
 	ReleaseURL    string    `json:"release_url,omitempty"`
 }
 
-// IsTerminal reports whether w is backed by a terminal character device.
+// IsTerminal reports whether w is backed by a real terminal character device
+// (excluding null devices such as /dev/null or NUL).
 func IsTerminal(w io.Writer) bool {
 	f, ok := w.(*os.File)
 	if !ok || f == nil {
@@ -34,7 +35,13 @@ func IsTerminal(w io.Writer) bool {
 	if err != nil {
 		return false
 	}
-	return fi.Mode()&os.ModeCharDevice != 0
+	if fi.Mode()&os.ModeCharDevice == 0 {
+		return false
+	}
+	if devNull, err := os.Stat(os.DevNull); err == nil && os.SameFile(fi, devNull) {
+		return false
+	}
+	return true
 }
 
 // ShouldSkipCheck reports whether automatic background update checks must be

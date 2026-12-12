@@ -174,3 +174,52 @@ func TestCheckCachedRefreshTTLAndETag(t *testing.T) {
 		t.Fatalf("expected conditional ETag refresh (hits=%d, 304s=%d)", hits.Load(), got304.Load())
 	}
 }
+
+func TestIsTerminalExcludesDevNull(t *testing.T) {
+	f, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatalf("open %s: %v", os.DevNull, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	if IsTerminal(f) {
+		t.Fatalf("IsTerminal(%s) = true, want false", os.DevNull)
+	}
+}
+
+func TestCheckCachedSuppressedSkipsManagerDetection(t *testing.T) {
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	defer srv.Close()
+	src, _ := NewManifestSource(ManifestConfig{URL: srv.URL + "/m.json", HTTPClient: srv.Client()})
+	pub, _, _ := GenerateKeypair()
+
+	detectCalls := 0
+	u, err := New(Config{
+		AppName:        "myapp",
+		CurrentVersion: "v0.1.0",
+		Source:         src,
+		PublicKeys:     []PublicKey{{KID: "k1", Key: pub}},
+		CacheDir:       t.TempDir(),
+		IsTerminal:     func() bool { return true },
+		Getenv: func(k string) string {
+			if k == "NO_UPDATE_CHECK" {
+				return "1"
+			}
+			return ""
+		},
+		detectFn: func(string) ManagerInfo {
+			detectCalls++
+			return ManagerInfo{Kind: ManagerNone}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := u.CheckCached(t.Context()); err != nil {
+		t.Fatalf("CheckCached: %v", err)
+	}
+	u.Wait()
+	if detectCalls != 0 {
+		t.Fatalf("suppressed CheckCached called detectManager %d times, want 0", detectCalls)
+	}
+}

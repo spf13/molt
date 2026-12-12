@@ -405,10 +405,15 @@ func detectArchFromTokens(tokens []string) string {
 
 func isNonExecutableMetadata(name string) bool {
 	lower := strings.ToLower(path.Base(name))
+	if strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz") || strings.HasSuffix(lower, ".zip") {
+		return false
+	}
 	for _, suf := range []string{
 		".sig", ".asc", ".minisig", ".sha256", ".sha512",
 		".txt", ".json", ".sbom", ".spdx", ".cdx",
 		".deb", ".rpm", ".apk", ".pkg", ".dmg", ".msi", ".msix",
+		".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst", ".tzst", ".tar",
+		".xz", ".gz", ".bz2", ".zst", ".7z", ".rar", ".lz4",
 	} {
 		if strings.HasSuffix(lower, suf) {
 			return true

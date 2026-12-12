@@ -514,19 +514,20 @@ func TestBinarySwapRollbackAndCleanupAndLock(t *testing.T) {
 		}
 	})
 
-	t.Run("CleanupOld removes stale .old.* backups only", func(t *testing.T) {
+	t.Run("CleanupOld removes stale .old.* and .new.* leftovers only", func(t *testing.T) {
 		dir := t.TempDir()
 		exe := filepath.Join(dir, "demo.exe")
 		stale1 := exe + ".old.123"
 		stale2 := exe + ".old.456"
+		stale3 := exe + ".new.789"
 		keep := filepath.Join(dir, "other.txt")
-		for _, p := range []string{exe, stale1, stale2, keep} {
+		for _, p := range []string{exe, stale1, stale2, stale3, keep} {
 			_ = os.WriteFile(p, []byte("x"), 0o644)
 		}
 		if err := CleanupOld(exe); err != nil {
 			t.Fatalf("CleanupOld: %v", err)
 		}
-		for _, gone := range []string{stale1, stale2} {
+		for _, gone := range []string{stale1, stale2, stale3} {
 			if _, err := os.Stat(gone); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("expected %s to be deleted", gone)
 			}

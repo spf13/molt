@@ -184,6 +184,16 @@ src, err := molt.NewManifestSource(molt.ManifestConfig{
 - `stderr` is not a TTY
 - `CurrentVersion` is empty or `"dev"`
 
+## Local Multi-Module Development
+
+Before `v0.1.0` is tagged, test both the root module and `cobracmd` together using a local (gitignored) Go workspace:
+
+```sh
+go work init . ./cobracmd
+go work edit -replace github.com/spf13/molt@v0.0.0=.
+go test -race ./... ./cobracmd/...
+```
+
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).

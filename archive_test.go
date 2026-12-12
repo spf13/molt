@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -56,7 +57,11 @@ func writeZip(t *testing.T, path string, entries []struct {
 
 	zw := zip.NewWriter(f)
 	for _, e := range entries {
-		hdr := &zip.FileHeader{Name: e.name, Method: zip.Deflate}
+		method := zip.Deflate
+		if len(e.body) == 0 {
+			method = zip.Store
+		}
+		hdr := &zip.FileHeader{Name: e.name, Method: method}
 		if e.mode != 0 {
 			hdr.SetMode(e.mode)
 		}
@@ -174,6 +179,33 @@ func TestArchiveSafetyRejections(t *testing.T) {
 		_, err := Extract(zpath, filepath.Join(tmp, "out"), AssetFormatZip, "app", 1024)
 		if !errors.Is(err, ErrExtractTooLarge) {
 			t.Fatalf("got err=%v, want ErrExtractTooLarge", err)
+		}
+	})
+
+	t.Run("zip entry count cap exceeded", func(t *testing.T) {
+		tmp := t.TempDir()
+		zpath := filepath.Join(tmp, "many.zip")
+		entries := make([]struct {
+			name string
+			mode os.FileMode
+			body []byte
+		}, maxArchiveEntries+1)
+		for i := range entries {
+			entries[i] = struct {
+				name string
+				mode os.FileMode
+				body []byte
+			}{name: fmt.Sprintf("f%05d", i), mode: 0o644}
+		}
+		writeZip(t, zpath, entries)
+		outDir := filepath.Join(tmp, "out")
+		_, err := Extract(zpath, outDir, AssetFormatZip, "app", 1<<20)
+		if !errors.Is(err, ErrExtractTooLarge) {
+			t.Fatalf("got err=%v, want ErrExtractTooLarge", err)
+		}
+		created, _ := os.ReadDir(outDir)
+		if len(created) != 0 {
+			t.Fatalf("expected 0 extracted files when entry cap exceeded, got %d", len(created))
 		}
 	})
 }

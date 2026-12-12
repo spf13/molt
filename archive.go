@@ -14,10 +14,12 @@ import (
 	"strings"
 )
 
+const maxArchiveEntries = 10000
+
 // Extract safely extracts archivePath (or copies a raw binary) into destDir,
 // rejecting zip-slip traversal, absolute paths, and escaping symlinks while
-// enforcing maxBytes across all extracted content. Returns the path to the
-// extracted target binary inside destDir.
+// enforcing maxBytes and a maximum entry count across all extracted content.
+// Returns the path to the extracted target binary inside destDir.
 func Extract(archivePath, destDir string, format AssetFormat, binaryName string, maxBytes int64) (string, error) {
 	if maxBytes <= 0 {
 		maxBytes = defaultMaxExtractSize
@@ -101,6 +103,7 @@ func extractTarGz(archivePath, destDir string, maxBytes int64) error {
 
 	tr := tar.NewReader(gz)
 	var total int64
+	entries := 0
 
 	for {
 		hdr, err := tr.Next()
@@ -114,6 +117,11 @@ func extractTarGz(archivePath, destDir string, maxBytes int64) error {
 		// Ignore PAX metadata headers.
 		if hdr.Typeflag == tar.TypeXHeader || hdr.Typeflag == tar.TypeXGlobalHeader || hdr.Typeflag == tar.TypeGNULongName || hdr.Typeflag == tar.TypeGNULongLink {
 			continue
+		}
+
+		entries++
+		if entries > maxArchiveEntries {
+			return fmt.Errorf("%w: archive exceeds %d entries", ErrExtractTooLarge, maxArchiveEntries)
 		}
 
 		rel, err := validateArchiveEntryPath(hdr.Name)
@@ -172,6 +180,10 @@ func extractZip(archivePath, destDir string, maxBytes int64) error {
 		return fmt.Errorf("opening zip archive: %w", err)
 	}
 	defer func() { _ = zr.Close() }()
+
+	if len(zr.File) > maxArchiveEntries {
+		return fmt.Errorf("%w: archive exceeds %d entries", ErrExtractTooLarge, maxArchiveEntries)
+	}
 
 	root, err := os.OpenRoot(destDir)
 	if err != nil {

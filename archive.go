@@ -71,7 +71,8 @@ func extractRaw(srcPath, destDir, binaryName string, maxBytes int64) (string, er
 	if err != nil {
 		return "", err
 	}
-	_, copyErr := copyExtractBounded(dst, src, maxBytes)
+	copyBuf := make([]byte, 32*1024)
+	_, copyErr := copyExtractBounded(dst, src, maxBytes, copyBuf)
 	closeErr := dst.Close()
 	if copyErr != nil {
 		return "", copyErr
@@ -104,6 +105,8 @@ func extractTarGz(archivePath, destDir string, maxBytes int64) error {
 	tr := tar.NewReader(gz)
 	var total int64
 	entries := 0
+	copyBuf := make([]byte, 32*1024)
+	createdDirs := make(map[string]struct{})
 
 	for {
 		hdr, err := tr.Next()
@@ -134,14 +137,14 @@ func extractTarGz(archivePath, destDir string, maxBytes int64) error {
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := mkdirAllRoot(root, rel); err != nil {
+			if err := mkdirAllRoot(root, rel, createdDirs); err != nil {
 				return err
 			}
 		case tar.TypeReg:
 			if hdr.Size < 0 || hdr.Size > maxBytes-total {
 				return fmt.Errorf("%w: limit %d bytes", ErrExtractTooLarge, maxBytes)
 			}
-			if err := mkdirAllRoot(root, path.Dir(rel)); err != nil {
+			if err := mkdirAllRoot(root, path.Dir(rel), createdDirs); err != nil {
 				return err
 			}
 			mode := fs.FileMode(hdr.Mode).Perm()
@@ -152,7 +155,7 @@ func extractTarGz(archivePath, destDir string, maxBytes int64) error {
 			if err != nil {
 				return err
 			}
-			n, copyErr := copyExtractBounded(out, tr, maxBytes-total)
+			n, copyErr := copyExtractBounded(out, tr, maxBytes-total, copyBuf)
 			closeErr := out.Close()
 			if copyErr != nil {
 				return copyErr
@@ -192,6 +195,8 @@ func extractZip(archivePath, destDir string, maxBytes int64) error {
 	defer func() { _ = root.Close() }()
 
 	var total int64
+	copyBuf := make([]byte, 32*1024)
+	createdDirs := make(map[string]struct{})
 	for _, zf := range zr.File {
 		rel, err := validateArchiveEntryPath(zf.Name)
 		if err != nil {
@@ -202,7 +207,7 @@ func extractZip(archivePath, destDir string, maxBytes int64) error {
 		}
 
 		if zf.FileInfo().IsDir() {
-			if err := mkdirAllRoot(root, rel); err != nil {
+			if err := mkdirAllRoot(root, rel, createdDirs); err != nil {
 				return err
 			}
 			continue
@@ -224,7 +229,7 @@ func extractZip(archivePath, destDir string, maxBytes int64) error {
 			continue
 		}
 
-		if err := mkdirAllRoot(root, path.Dir(rel)); err != nil {
+		if err := mkdirAllRoot(root, path.Dir(rel), createdDirs); err != nil {
 			return err
 		}
 
@@ -241,7 +246,7 @@ func extractZip(archivePath, destDir string, maxBytes int64) error {
 			_ = rc.Close()
 			return err
 		}
-		n, copyErr := copyExtractBounded(out, rc, maxBytes-total)
+		n, copyErr := copyExtractBounded(out, rc, maxBytes-total, copyBuf)
 		closeOut := out.Close()
 		closeIn := rc.Close()
 		if copyErr != nil {
@@ -258,11 +263,17 @@ func extractZip(archivePath, destDir string, maxBytes int64) error {
 	return nil
 }
 
-func copyExtractBounded(dst io.Writer, src io.Reader, remaining int64) (int64, error) {
+type writerOnly struct {
+	io.Writer
+}
+
+func copyExtractBounded(dst io.Writer, src io.Reader, remaining int64, buf []byte) (int64, error) {
 	if remaining < 0 {
 		return 0, ErrExtractTooLarge
 	}
-	n, err := io.Copy(dst, io.LimitReader(src, remaining+1))
+	// Wrap dst so io.CopyBuffer uses buf instead of deferring to
+	// (*os.File).ReadFrom, which allocates a fresh buffer per entry.
+	n, err := io.CopyBuffer(writerOnly{dst}, io.LimitReader(src, remaining+1), buf)
 	if err != nil {
 		return n, err
 	}
@@ -323,8 +334,11 @@ func validateLinkTarget(entryRel, linkTarget string, isHardlink bool) error {
 	return nil
 }
 
-func mkdirAllRoot(root *os.Root, rel string) error {
+func mkdirAllRoot(root *os.Root, rel string, created map[string]struct{}) error {
 	if rel == "" || rel == "." {
+		return nil
+	}
+	if _, ok := created[rel]; ok {
 		return nil
 	}
 	parts := strings.Split(rel, "/")
@@ -338,9 +352,13 @@ func mkdirAllRoot(root *os.Root, rel string) error {
 		} else {
 			cur = cur + "/" + part
 		}
+		if _, ok := created[cur]; ok {
+			continue
+		}
 		if err := root.Mkdir(cur, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
 			return err
 		}
+		created[cur] = struct{}{}
 	}
 	return nil
 }

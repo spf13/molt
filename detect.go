@@ -176,7 +176,7 @@ func detectByPath(p string, env detectEnv) ManagerInfo {
 	}
 
 	// Nix
-	if strings.HasPrefix(norm, "/nix/store/") || strings.Contains(norm, "/nix/store/") {
+	if strings.Contains(norm, "/nix/store/") {
 		return ManagerInfo{
 			Kind:        ManagerNix,
 			Name:        "Nix",

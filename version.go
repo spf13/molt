@@ -14,7 +14,7 @@ type Version struct {
 	major      uint64
 	minor      uint64
 	patch      uint64
-	prerelease []string
+	prerelease string
 	build      string
 	valid      bool
 }
@@ -36,30 +36,33 @@ func ParseVersion(raw string) (Version, error) {
 		s = core
 	}
 
-	var prerelease []string
+	var prerelease string
 	if core, pre, hasPre := strings.Cut(s, "-"); hasPre {
-		parts, err := parsePrerelease(pre)
-		if err != nil {
+		if err := validatePrerelease(pre); err != nil {
 			return Version{}, fmt.Errorf("%w: %q %v", ErrInvalidVersion, raw, err)
 		}
-		prerelease = parts
+		prerelease = pre
 		s = core
 	}
 
-	parts := strings.Split(s, ".")
-	if len(parts) != 3 {
+	p0, rest, ok := strings.Cut(s, ".")
+	if !ok {
+		return Version{}, fmt.Errorf("%w: %q must have major.minor.patch", ErrInvalidVersion, raw)
+	}
+	p1, p2, ok := strings.Cut(rest, ".")
+	if !ok || strings.IndexByte(p2, '.') >= 0 {
 		return Version{}, fmt.Errorf("%w: %q must have major.minor.patch", ErrInvalidVersion, raw)
 	}
 
-	maj, err := parseNumericIdent(parts[0])
+	maj, err := parseNumericIdent(p0)
 	if err != nil {
 		return Version{}, fmt.Errorf("%w: %q major: %v", ErrInvalidVersion, raw, err)
 	}
-	minV, err := parseNumericIdent(parts[1])
+	minV, err := parseNumericIdent(p1)
 	if err != nil {
 		return Version{}, fmt.Errorf("%w: %q minor: %v", ErrInvalidVersion, raw, err)
 	}
-	pat, err := parseNumericIdent(parts[2])
+	pat, err := parseNumericIdent(p2)
 	if err != nil {
 		return Version{}, fmt.Errorf("%w: %q patch: %v", ErrInvalidVersion, raw, err)
 	}
@@ -94,14 +97,14 @@ func (v Version) Patch() uint64 { return v.patch }
 
 // Prerelease returns the dot-joined prerelease string, or "" if none.
 func (v Version) Prerelease() string {
-	return strings.Join(v.prerelease, ".")
+	return v.prerelease
 }
 
 // Build returns the build metadata string, or "" if none.
 func (v Version) Build() string { return v.build }
 
 // IsPrerelease reports whether v has prerelease identifiers.
-func (v Version) IsPrerelease() bool { return len(v.prerelease) > 0 }
+func (v Version) IsPrerelease() bool { return v.prerelease != "" }
 
 // IsZero reports whether v is the unset zero value.
 func (v Version) IsZero() bool { return !v.valid }
@@ -118,9 +121,9 @@ func (v Version) String() string {
 	b.WriteString(strconv.FormatUint(v.minor, 10))
 	b.WriteByte('.')
 	b.WriteString(strconv.FormatUint(v.patch, 10))
-	if len(v.prerelease) > 0 {
+	if v.prerelease != "" {
 		b.WriteByte('-')
-		b.WriteString(strings.Join(v.prerelease, "."))
+		b.WriteString(v.prerelease)
 	}
 	if v.build != "" {
 		b.WriteByte('+')
@@ -143,8 +146,8 @@ func (v Version) Compare(other Version) int {
 		return c
 	}
 
-	vPre := len(v.prerelease) > 0
-	oPre := len(other.prerelease) > 0
+	vPre := v.prerelease != ""
+	oPre := other.prerelease != ""
 	if !vPre && !oPre {
 		return 0
 	}
@@ -154,14 +157,25 @@ func (v Version) Compare(other Version) int {
 	if !oPre {
 		return -1 // prerelease < release
 	}
+	return comparePrerelease(v.prerelease, other.prerelease)
+}
 
-	n := min(len(v.prerelease), len(other.prerelease))
-	for i := range n {
-		if c := comparePrereleaseIdent(v.prerelease[i], other.prerelease[i]); c != 0 {
+func comparePrerelease(a, b string) int {
+	for a != "" && b != "" {
+		aIdent, aRest, _ := strings.Cut(a, ".")
+		bIdent, bRest, _ := strings.Cut(b, ".")
+		if c := comparePrereleaseIdent(aIdent, bIdent); c != 0 {
 			return c
 		}
+		a, b = aRest, bRest
 	}
-	return cmp.Compare(len(v.prerelease), len(other.prerelease))
+	if a == "" && b == "" {
+		return 0
+	}
+	if a == "" {
+		return -1
+	}
+	return 1
 }
 
 // Equal reports whether v and other have equal SemVer precedence.
@@ -218,37 +232,43 @@ func parseNumericIdent(s string) (uint64, error) {
 	return strconv.ParseUint(s, 10, 64)
 }
 
-func parsePrerelease(pre string) ([]string, error) {
+func validatePrerelease(pre string) error {
 	if pre == "" {
-		return nil, fmt.Errorf("empty prerelease")
+		return fmt.Errorf("empty prerelease")
 	}
-	parts := strings.Split(pre, ".")
-	for _, p := range parts {
+	rem := pre
+	for {
+		p, rest, more := strings.Cut(rem, ".")
 		if p == "" {
-			return nil, fmt.Errorf("empty prerelease identifier")
+			return fmt.Errorf("empty prerelease identifier")
 		}
 		allDigits := true
 		for i := range len(p) {
 			c := p[i]
 			if !isIdentChar(c) {
-				return nil, fmt.Errorf("invalid char %q in prerelease", c)
+				return fmt.Errorf("invalid char %q in prerelease", c)
 			}
 			if c < '0' || c > '9' {
 				allDigits = false
 			}
 		}
 		if allDigits && len(p) > 1 && p[0] == '0' {
-			return nil, fmt.Errorf("leading zero in numeric prerelease %q", p)
+			return fmt.Errorf("leading zero in numeric prerelease %q", p)
 		}
+		if !more {
+			return nil
+		}
+		rem = rest
 	}
-	return parts, nil
 }
 
 func validBuildMeta(build string) bool {
 	if build == "" {
 		return false
 	}
-	for _, p := range strings.Split(build, ".") {
+	rem := build
+	for {
+		p, rest, more := strings.Cut(rem, ".")
 		if p == "" {
 			return false
 		}
@@ -257,8 +277,11 @@ func validBuildMeta(build string) bool {
 				return false
 			}
 		}
+		if !more {
+			return true
+		}
+		rem = rest
 	}
-	return true
 }
 
 func isIdentChar(c byte) bool {

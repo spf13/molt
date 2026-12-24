@@ -69,10 +69,7 @@ func buildReleaseFixture(t *testing.T, version string, binaryBytes []byte) *rele
 		t.Fatalf("read archive: %v", err)
 	}
 	cs := fmt.Sprintf("%s  %s\n", SHA256Bytes(archiveBytes), archiveName)
-	sig, err := Sign(priv, "ci-1", []byte(cs))
-	if err != nil {
-		t.Fatalf("sign checksums: %v", err)
-	}
+	sig := signRelease(t, priv, "ci-1", "demo", version, []byte(cs))
 
 	return &releaseFixture{
 		version:        version,
@@ -212,7 +209,8 @@ func TestEndToEndApplyAndSecurityGuards(t *testing.T) {
 		if err != nil {
 			t.Fatalf("stat replaced binary: %v", err)
 		}
-		if info.Mode().Perm() != 0o755 {
+		// Windows has no Unix mode bits; it reports the file's own read-only flag only.
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0o755 {
 			t.Fatalf("mode = %o, want 0755", info.Mode().Perm())
 		}
 	})
@@ -292,7 +290,7 @@ func TestEndToEndApplyAndSecurityGuards(t *testing.T) {
 		now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 
 		keysDoc := SigningKeysDoc{
-			Version: 1,
+			Version: 2,
 			Keys: []SigningKeyEntry{
 				{
 					KID:       fx.kid,
@@ -303,7 +301,7 @@ func TestEndToEndApplyAndSecurityGuards(t *testing.T) {
 			},
 		}
 		fx.signingKeysDoc, _ = json.Marshal(keysDoc)
-		fx.signingKeysSig, _ = Sign(fx.rootPriv, "root-1", fx.signingKeysDoc)
+		fx.signingKeysSig, _ = SignSigningKeys(fx.rootPriv, "root-1", "demo", fx.signingKeysDoc)
 		fx.includeKeysDoc = true
 
 		srv := fx.serveGitHub(t)
@@ -339,7 +337,7 @@ func TestEndToEndApplyAndSecurityGuards(t *testing.T) {
 		// Revoked KID fails with ErrKeyRevoked.
 		keysDoc.RevokedKIDs = []string{fx.kid}
 		fx.signingKeysDoc, _ = json.Marshal(keysDoc)
-		fx.signingKeysSig, _ = Sign(fx.rootPriv, "root-1", fx.signingKeysDoc)
+		fx.signingKeysSig, _ = SignSigningKeys(fx.rootPriv, "root-1", "demo", fx.signingKeysDoc)
 		exePath3 := writeFakeBinary(t, "v0.1.0")
 		uRev, _ := New(Config{
 			AppName: "demo", CurrentVersion: "v0.1.0", Source: src,
@@ -424,7 +422,7 @@ func TestEndToEndApplyAndSecurityGuards(t *testing.T) {
 			},
 		}
 		manifestBytes, _ = json.Marshal(doc)
-		manifestSig, _ = Sign(fx.priv, fx.kid, manifestBytes)
+		manifestSig, _ = Sign(fx.priv, fx.kid, "demo", MustParseVersion("v0.2.0"), manifestBytes)
 
 		src, err := NewManifestSource(ManifestConfig{
 			URL:        srv.URL + "/manifest.json",

@@ -378,6 +378,8 @@ func convertGHRelease(raw ghRelease, etag string) (*Release, error) {
 			URL:  dlURL,
 			Size: a.Size,
 		}
+		// A "<name>.sig" beside an asset names its detached signature: the
+		// checksums and signing-keys assets read this to find theirs.
 		if sigAsset, ok := sigByBase[a.Name]; ok {
 			asset.SignatureURL = sigAsset.URL
 		}

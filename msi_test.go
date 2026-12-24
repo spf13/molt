@@ -429,10 +429,7 @@ func TestMSIApplier_EndToEndWithUpdaterAndSharedLock(t *testing.T) {
 	msiBytes := []byte("signed-msi-payload")
 	assetName := "MyApp_0.2.0_windows_amd64.msi"
 	cs := fmt.Sprintf("%s  %s\n", SHA256Bytes(msiBytes), assetName)
-	sig, err := Sign(priv, "ci-1", []byte(cs))
-	if err != nil {
-		t.Fatalf("Sign: %v", err)
-	}
+	sig := signRelease(t, priv, "ci-1", "MyApp", "v0.2.0", []byte(cs))
 
 	srv := newBundleTestServer(t, "v0.2.0", assetName, msiBytes, []byte(cs), sig)
 	src, err := NewGitHubSource(GitHubConfig{

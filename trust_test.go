@@ -9,6 +9,36 @@ import (
 	"time"
 )
 
+// testVer parses a version used by the security tests.
+func testVer(t *testing.T, s string) Version {
+	t.Helper()
+	v, err := ParseVersion(s)
+	if err != nil {
+		t.Fatalf("ParseVersion(%q): %v", s, err)
+	}
+	return v
+}
+
+// signRelease signs a release payload for app and version.
+func signRelease(t *testing.T, priv ed25519.PrivateKey, kid, app, version string, payload []byte) []byte {
+	t.Helper()
+	sig, err := Sign(priv, kid, app, testVer(t, version), payload)
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	return sig
+}
+
+// signKeyList signs a signing-keys.json document for app.
+func signKeyList(t *testing.T, priv ed25519.PrivateKey, kid, app string, doc []byte) []byte {
+	t.Helper()
+	sig, err := SignSigningKeys(priv, kid, app, doc)
+	if err != nil {
+		t.Fatalf("SignSigningKeys: %v", err)
+	}
+	return sig
+}
+
 func TestKeyParsingFormats(t *testing.T) {
 	pub, priv, err := GenerateKeypair()
 	if err != nil {
@@ -83,7 +113,7 @@ func TestVerifierFailClosedAndRotation(t *testing.T) {
 	payload := []byte("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  app_1.0.0_linux_amd64.tar.gz\n")
 
 	keysDoc := SigningKeysDoc{
-		Version: 1,
+		Version: 2,
 		Keys: []SigningKeyEntry{
 			{
 				KID:       "ci-2026-q2",
@@ -104,10 +134,7 @@ func TestVerifierFailClosedAndRotation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal keys doc: %v", err)
 	}
-	keysDocSig, err := Sign(rootPriv, "root-1", keysDocBytes)
-	if err != nil {
-		t.Fatalf("sign keys doc: %v", err)
-	}
+	keysDocSig := signKeyList(t, rootPriv, "root-1", "demo", keysDocBytes)
 
 	v := &Verifier{
 		PublicKeys: []PublicKey{
@@ -119,25 +146,22 @@ func TestVerifierFailClosedAndRotation(t *testing.T) {
 	}
 
 	t.Run("missing signature fails closed", func(t *testing.T) {
-		_, err := v.Verify(payload, nil, nil, nil)
+		_, err := v.Verify("demo", testVer(t, "v0.2.0"), payload, nil, nil, nil)
 		if !errors.Is(err, ErrSignatureMissing) {
 			t.Fatalf("got err=%v, want ErrSignatureMissing", err)
 		}
 	})
 
 	t.Run("malformed signature fails closed", func(t *testing.T) {
-		_, err := v.Verify(payload, []byte("{not-json"), nil, nil)
+		_, err := v.Verify("demo", testVer(t, "v0.2.0"), payload, []byte("{not-json"), nil, nil)
 		if !errors.Is(err, ErrSignatureInvalid) {
 			t.Fatalf("got err=%v, want ErrSignatureInvalid", err)
 		}
 	})
 
 	t.Run("valid root-to-CI rotation succeeds", func(t *testing.T) {
-		sig, err := Sign(ciPriv, "ci-2026-q2", payload)
-		if err != nil {
-			t.Fatalf("Sign: %v", err)
-		}
-		kid, err := v.Verify(payload, sig, keysDocBytes, keysDocSig)
+		sig := signRelease(t, ciPriv, "ci-2026-q2", "demo", "v0.2.0", payload)
+		kid, err := v.Verify("demo", testVer(t, "v0.2.0"), payload, sig, keysDocBytes, keysDocSig)
 		if err != nil {
 			t.Fatalf("Verify: %v", err)
 		}
@@ -147,35 +171,26 @@ func TestVerifierFailClosedAndRotation(t *testing.T) {
 	})
 
 	t.Run("1-byte tampered payload fails", func(t *testing.T) {
-		sig, err := Sign(ciPriv, "ci-2026-q2", payload)
-		if err != nil {
-			t.Fatalf("Sign: %v", err)
-		}
+		sig := signRelease(t, ciPriv, "ci-2026-q2", "demo", "v0.2.0", payload)
 		tampered := append([]byte(nil), payload...)
 		tampered[0] ^= 0x01
-		_, err = v.Verify(tampered, sig, keysDocBytes, keysDocSig)
+		_, err := v.Verify("demo", testVer(t, "v0.2.0"), tampered, sig, keysDocBytes, keysDocSig)
 		if !errors.Is(err, ErrSignatureInvalid) {
 			t.Fatalf("got err=%v, want ErrSignatureInvalid", err)
 		}
 	})
 
 	t.Run("unknown kid fails", func(t *testing.T) {
-		sig, err := Sign(unknownPriv, "unknown-kid", payload)
-		if err != nil {
-			t.Fatalf("Sign: %v", err)
-		}
-		_, err = v.Verify(payload, sig, keysDocBytes, keysDocSig)
+		sig := signRelease(t, unknownPriv, "unknown-kid", "demo", "v0.2.0", payload)
+		_, err := v.Verify("demo", testVer(t, "v0.2.0"), payload, sig, keysDocBytes, keysDocSig)
 		if !errors.Is(err, ErrKeyUnknown) {
 			t.Fatalf("got err=%v, want ErrKeyUnknown", err)
 		}
 	})
 
 	t.Run("expired CI key fails", func(t *testing.T) {
-		sig, err := Sign(oldPriv, "ci-expired", payload)
-		if err != nil {
-			t.Fatalf("Sign: %v", err)
-		}
-		_, err = v.Verify(payload, sig, keysDocBytes, keysDocSig)
+		sig := signRelease(t, oldPriv, "ci-expired", "demo", "v0.2.0", payload)
+		_, err := v.Verify("demo", testVer(t, "v0.2.0"), payload, sig, keysDocBytes, keysDocSig)
 		if !errors.Is(err, ErrKeyExpired) {
 			t.Fatalf("got err=%v, want ErrKeyExpired", err)
 		}
@@ -186,49 +201,41 @@ func TestVerifierFailClosedAndRotation(t *testing.T) {
 			RootKeys: []PublicKey{{KID: "root-1", Key: rootPub}},
 			Now:      func() time.Time { return now.Add(-48 * time.Hour) },
 		}
-		sig, err := Sign(ciPriv, "ci-2026-q2", payload)
-		if err != nil {
-			t.Fatalf("Sign: %v", err)
-		}
-		_, err = earlyVerifier.Verify(payload, sig, keysDocBytes, keysDocSig)
+		sig := signRelease(t, ciPriv, "ci-2026-q2", "demo", "v0.2.0", payload)
+		_, err := earlyVerifier.Verify("demo", testVer(t, "v0.2.0"), payload, sig, keysDocBytes, keysDocSig)
 		if !errors.Is(err, ErrKeyExpired) {
 			t.Fatalf("got err=%v, want ErrKeyExpired", err)
 		}
 	})
 
 	t.Run("revoked kid fails even if pinned in PublicKeys", func(t *testing.T) {
-		sig, err := Sign(oldPriv, "revoked-kid", payload)
-		if err != nil {
-			t.Fatalf("Sign: %v", err)
-		}
-		_, err = v.Verify(payload, sig, keysDocBytes, keysDocSig)
+		sig := signRelease(t, oldPriv, "revoked-kid", "demo", "v0.2.0", payload)
+		_, err := v.Verify("demo", testVer(t, "v0.2.0"), payload, sig, keysDocBytes, keysDocSig)
 		if !errors.Is(err, ErrKeyRevoked) {
 			t.Fatalf("got err=%v, want ErrKeyRevoked", err)
 		}
 	})
 
 	t.Run("tampered signing-keys.json fails root verification", func(t *testing.T) {
-		sig, err := Sign(ciPriv, "ci-2026-q2", payload)
-		if err != nil {
-			t.Fatalf("Sign: %v", err)
-		}
+		sig := signRelease(t, ciPriv, "ci-2026-q2", "demo", "v0.2.0", payload)
 		tamperedDoc := append([]byte(nil), keysDocBytes...)
 		tamperedDoc[len(tamperedDoc)-1] = ' '
-		_, err = v.Verify(payload, sig, tamperedDoc, keysDocSig)
+		_, err := v.Verify("demo", testVer(t, "v0.2.0"), payload, sig, tamperedDoc, keysDocSig)
 		if !errors.Is(err, ErrSignatureInvalid) {
 			t.Fatalf("got err=%v, want ErrSignatureInvalid", err)
 		}
 	})
 
 	t.Run("domain separation prevents raw Ed25519 signature reuse", func(t *testing.T) {
-		// Sign payload WITHOUT DomainSeparator and verify rejection.
+		// Sign the bare payload, without the framing the verifier builds.
 		rawSig := ed25519.Sign(oldPriv, payload)
 		rawDoc, _ := json.Marshal(Signature{
-			Version: 1,
+			Version: signatureFormat,
 			KID:     "pinned-1",
 			Sig:     EncodePublicKeyBase64(ed25519.PublicKey(rawSig)),
 		})
-		_, err := v.Verify(payload, rawDoc, nil, nil)
+		publicOnly := &Verifier{PublicKeys: []PublicKey{{KID: "pinned-1", Key: oldPub}}}
+		_, err := publicOnly.Verify("demo", testVer(t, "v0.2.0"), payload, rawDoc, nil, nil)
 		if !errors.Is(err, ErrSignatureInvalid) {
 			t.Fatalf("got err=%v, want ErrSignatureInvalid", err)
 		}

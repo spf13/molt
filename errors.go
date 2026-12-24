@@ -38,6 +38,10 @@ var (
 	// ErrDowngrade is returned when the target version is lower than the current version.
 	ErrDowngrade = errors.New("molt: downgrade refused")
 
+	// ErrVersionMismatch is returned when the source offers a release other than
+	// the version pinned in Config.TargetVersion.
+	ErrVersionMismatch = errors.New("molt: release version differs from the pinned target version")
+
 	// ErrManagedInstall is returned when the executable is managed by an external package manager.
 	ErrManagedInstall = errors.New("molt: installation is managed by an external package manager")
 

@@ -68,6 +68,8 @@ type Release struct {
 
 	// ManifestBytes holds the exact raw manifest bytes when returned by ManifestSource,
 	// allowing verification of a detached manifest.json.sig over the fetched payload.
+	// A custom Source that fills ManifestBytes must take each Asset.SHA256 from those
+	// same bytes; a digest from another document is not covered by the signature.
 	ManifestBytes []byte `json:"-"`
 }
 

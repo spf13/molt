@@ -535,10 +535,7 @@ func TestAppBundleApplier_EndToEndWithUpdaterAndSharedLock(t *testing.T) {
 	zipBytes := []byte("signed-app-zip-payload")
 	assetName := "MyApp_0.2.0_darwin_universal.zip"
 	cs := fmt.Sprintf("%s  %s\n", SHA256Bytes(zipBytes), assetName)
-	sig, err := Sign(priv, "ci-1", []byte(cs))
-	if err != nil {
-		t.Fatalf("Sign: %v", err)
-	}
+	sig := signRelease(t, priv, "ci-1", "MyApp", "v0.2.0", []byte(cs))
 
 	srv := newBundleTestServer(t, "v0.2.0", assetName, zipBytes, []byte(cs), sig)
 
@@ -608,10 +605,7 @@ func TestAppBundleApplier_DMGFallbackSelectedOverZipWhenNotWritable(t *testing.T
 	zipName := "MyApp_0.2.0_darwin_universal.zip"
 	dmgName := "MyApp_0.2.0_darwin_universal.dmg"
 	cs := fmt.Sprintf("%s  %s\n%s  %s\n", SHA256Bytes(zipBytes), zipName, SHA256Bytes(dmgBytes), dmgName)
-	sig, err := Sign(priv, "ci-1", []byte(cs))
-	if err != nil {
-		t.Fatalf("Sign: %v", err)
-	}
+	sig := signRelease(t, priv, "ci-1", "MyApp", "v0.2.0", []byte(cs))
 
 	var srv *httptest.Server
 	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

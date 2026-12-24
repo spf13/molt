@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -72,6 +73,50 @@ func TestCheckCachedOptOutsZeroHTTPRequests(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCheckCachedDropsVersionThePinForbids(t *testing.T) {
+	cacheDir := t.TempDir()
+	cachePath, err := resolveCacheFilePath("myapp", cacheDir)
+	if err != nil {
+		t.Fatalf("resolveCacheFilePath: %v", err)
+	}
+	if err := writeCacheFileAtomic(cachePath, CacheEntry{
+		CheckedAt:     time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC),
+		LatestVersion: "v0.9.0",
+		ReleaseURL:    "https://example.invalid/v0.9.0",
+	}); err != nil {
+		t.Fatalf("writeCacheFileAtomic: %v", err)
+	}
+	src, err := NewManifestSource(ManifestConfig{URL: "https://example.invalid/manifest.json"})
+	if err != nil {
+		t.Fatalf("NewManifestSource: %v", err)
+	}
+	pub, _, _ := GenerateKeypair()
+	u, err := New(Config{
+		AppName:        "myapp",
+		CurrentVersion: "v0.1.0",
+		TargetVersion:  "v0.3.0",
+		Source:         src,
+		PublicKeys:     []PublicKey{{KID: "k1", Key: pub}},
+		CacheDir:       cacheDir,
+		CacheTTL:       24 * time.Hour,
+		Now:            func() time.Time { return time.Date(2026, 6, 15, 11, 0, 0, 0, time.UTC) },
+		IsTerminal:     func() bool { return true },
+		Getenv:         func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	res, err := u.CheckCached(t.Context())
+	if err != nil {
+		t.Fatalf("CheckCached: %v", err)
+	}
+	if res.UpdateAvailable || !res.Latest.IsZero() || res.ReleaseURL != "" {
+		t.Fatalf("pinned-offered cache advertised latest %q (available=%v, url=%q), want nothing",
+			res.Latest, res.UpdateAvailable, res.ReleaseURL)
+	}
+	u.Wait()
 }
 
 func TestCheckCachedRefreshTTLAndETag(t *testing.T) {
@@ -142,7 +187,8 @@ func TestCheckCachedRefreshTTLAndETag(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat cache file: %v", err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	// Windows has no Unix mode bits; it reports the file's own read-only flag only.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("cache file mode = %o, want 0600", info.Mode().Perm())
 	}
 

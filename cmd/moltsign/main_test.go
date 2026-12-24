@@ -33,7 +33,8 @@ func TestMoltsignCLIRoundTripAndUpdaterApply(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat privFile: %v", err)
 	}
-	if privInfo.Mode().Perm() != 0o600 {
+	// Windows has no Unix mode bits; it reports the file's own read-only flag only.
+	if runtime.GOOS != "windows" && privInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("privFile mode = %o, want 0600", privInfo.Mode().Perm())
 	}
 
@@ -56,7 +57,7 @@ func TestMoltsignCLIRoundTripAndUpdaterApply(t *testing.T) {
 	// 3. sign via file
 	out.Reset()
 	errBuf.Reset()
-	code = run([]string{"sign", "--key", privFile, "--kid", "release-2026", checksumsPath}, &out, &errBuf)
+	code = run([]string{"sign", "--key", privFile, "--kid", "release-2026", "--app", "tool", "--version", "0.2.0", checksumsPath}, &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("sign failed (code=%d): %s", code, errBuf.String())
 	}
@@ -64,7 +65,7 @@ func TestMoltsignCLIRoundTripAndUpdaterApply(t *testing.T) {
 	// 4. verify succeeds
 	out.Reset()
 	errBuf.Reset()
-	code = run([]string{"verify", "--pub", pubFile, "--sig", checksumsPath + ".sig", checksumsPath}, &out, &errBuf)
+	code = run([]string{"verify", "--pub", pubFile, "--sig", checksumsPath + ".sig", "--app", "tool", "--version", "v0.2.0", checksumsPath}, &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("verify failed (code=%d): %s", code, errBuf.String())
 	}
@@ -78,7 +79,7 @@ func TestMoltsignCLIRoundTripAndUpdaterApply(t *testing.T) {
 	envSig := filepath.Join(tmp, "env.sig")
 	out.Reset()
 	errBuf.Reset()
-	code = run([]string{"sign", "--key", "env:MOLT_TEST_SIGNING_KEY", "--kid", "release-2026", "--out", envSig, checksumsPath}, &out, &errBuf)
+	code = run([]string{"sign", "--key", "env:MOLT_TEST_SIGNING_KEY", "--kid", "release-2026", "--app", "tool", "--version", "0.2.0", "--out", envSig, checksumsPath}, &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("sign via env failed (code=%d): %s", code, errBuf.String())
 	}
@@ -96,7 +97,7 @@ func TestMoltsignCLIRoundTripAndUpdaterApply(t *testing.T) {
 	}
 	now := time.Now().UTC()
 	keysDoc := molt.SigningKeysDoc{
-		Version: 1,
+		Version: 2,
 		Keys: []molt.SigningKeyEntry{
 			{
 				KID:       "release-2026",
@@ -112,7 +113,7 @@ func TestMoltsignCLIRoundTripAndUpdaterApply(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	code = run([]string{"sign-keys", "--root-key", rootPrivFile, "--root-kid", "root-1", keysDocPath}, &out, &errBuf)
+	code = run([]string{"sign-keys", "--root-key", rootPrivFile, "--root-kid", "root-1", "--app", "tool", keysDocPath}, &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("sign-keys failed (code=%d): %s", code, errBuf.String())
 	}

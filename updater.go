@@ -22,8 +22,11 @@ type Config struct {
 	Applier        Applier
 
 	// Tier 1 embedded Ed25519 public keys (supports multiple keys for overlap rotation).
+	// PublicKeys are ignored when RootKeys are set.
 	PublicKeys []PublicKey
 	// Tier 2 offline root Ed25519 public keys used to verify signing-keys.json.sig.
+	// When set, a root-signed signing-keys.json is required and is the only
+	// authority for release signing keys; PublicKeys are ignored.
 	RootKeys []PublicKey
 	// InsecureSkipVerifySignature must be explicitly true to allow empty PublicKeys & RootKeys.
 	InsecureSkipVerifySignature bool
@@ -65,6 +68,7 @@ type Config struct {
 type Updater struct {
 	cfg        Config
 	current    Version
+	target     Version
 	applier    Applier
 	verifier   *Verifier
 	goos       string
@@ -78,12 +82,19 @@ type Updater struct {
 // New validates cfg and constructs an Updater.
 // It fails closed with ErrNoPublicKeys when both PublicKeys and RootKeys are
 // empty unless cfg.InsecureSkipVerifySignature is explicitly set to true.
+// With signature verification on, AppName is required: the name a release is
+// signed for is never guessed from the running executable.
 func New(cfg Config) (*Updater, error) {
 	if cfg.Source == nil {
 		return nil, fmt.Errorf("molt: Source is required")
 	}
-	if !cfg.InsecureSkipVerifySignature && len(cfg.PublicKeys) == 0 && len(cfg.RootKeys) == 0 {
-		return nil, ErrNoPublicKeys
+	if !cfg.InsecureSkipVerifySignature {
+		if len(cfg.PublicKeys) == 0 && len(cfg.RootKeys) == 0 {
+			return nil, ErrNoPublicKeys
+		}
+		if strings.TrimSpace(cfg.AppName) == "" {
+			return nil, errors.New("molt: AppName is required when signature verification is on")
+		}
 	}
 
 	var cur Version
@@ -94,6 +105,15 @@ func New(cfg Config) (*Updater, error) {
 			return nil, fmt.Errorf("current version: %w", err)
 		}
 		cur = parsed
+	}
+
+	var target Version
+	if tv := strings.TrimSpace(cfg.TargetVersion); tv != "" {
+		parsed, err := ParseVersion(tv)
+		if err != nil {
+			return nil, fmt.Errorf("target version: %w", err)
+		}
+		target = parsed
 	}
 
 	if cfg.MaxDownloadBytes <= 0 {
@@ -131,12 +151,26 @@ func New(cfg Config) (*Updater, error) {
 	return &Updater{
 		cfg:        cfg,
 		current:    cur,
+		target:     target,
 		applier:    applier,
 		verifier:   &Verifier{PublicKeys: cfg.PublicKeys, RootKeys: cfg.RootKeys, Now: cfg.Now},
 		goos:       goos,
 		goarch:     goarch,
 		binaryName: binaryName,
 	}, nil
+}
+
+// checkPinnedVersion refuses a release other than the one TargetVersion pins.
+// It runs in the updater so every Source is held to the pin, not only the ones
+// that fetch by tag themselves.
+func (u *Updater) checkPinnedVersion(rel *Release) error {
+	if u.target.IsZero() {
+		return nil
+	}
+	if u.target.String() != rel.Version.String() {
+		return fmt.Errorf("%w: pinned %s, source offered %s", ErrVersionMismatch, u.target, rel.Version)
+	}
+	return nil
 }
 
 func (u *Updater) now() time.Time {
@@ -226,6 +260,9 @@ func (u *Updater) checkWithContext(ctx context.Context, etag string, target Targ
 	}
 	if rel.NotModified {
 		return res, nil
+	}
+	if err := u.checkPinnedVersion(rel); err != nil {
+		return nil, err
 	}
 
 	res.Latest = rel.Version
@@ -369,6 +406,9 @@ func (u *Updater) Apply(ctx context.Context) (*ApplyResult, error) {
 	if rel.NotModified || rel.Version.IsZero() {
 		return nil, fmt.Errorf("molt: source returned no release version")
 	}
+	if err := u.checkPinnedVersion(rel); err != nil {
+		return nil, err
+	}
 
 	if !u.current.IsZero() {
 		cmpVal := rel.Version.Compare(u.current)
@@ -482,9 +522,13 @@ func (u *Updater) verifyArtifact(ctx context.Context, rel *Release, asset Asset,
 		return got, "", false, err
 	}
 
-	// Fetch optional Tier 2 signing-keys.json + signing-keys.json.sig when RootKeys are configured.
+	// Fetch the Tier 2 signing-keys.json + signing-keys.json.sig. When RootKeys
+	// are configured the list is mandatory and is the only key authority.
 	var signingKeysJSON, signingKeysSig []byte
-	if len(u.cfg.RootKeys) > 0 && rel.SigningKeysAsset != nil {
+	if len(u.cfg.RootKeys) > 0 {
+		if rel.SigningKeysAsset == nil {
+			return "", "", false, fmt.Errorf("%w: RootKeys are set but the release has no signing-keys.json", ErrKeyUnknown)
+		}
 		signingKeysJSON, err = u.downloadBytes(ctx, *rel.SigningKeysAsset, defaultMaxMetadataSize)
 		if err != nil {
 			return "", "", false, fmt.Errorf("downloading signing-keys.json: %w", err)
@@ -527,7 +571,7 @@ func (u *Updater) verifyArtifact(ctx context.Context, rel *Release, asset Asset,
 		if err != nil {
 			return "", "", false, err
 		}
-		kid, err = u.verifier.Verify(checksumsBytes, sigBytes, signingKeysJSON, signingKeysSig)
+		kid, err = u.verifier.Verify(u.cfg.AppName, rel.Version, checksumsBytes, sigBytes, signingKeysJSON, signingKeysSig)
 		if err != nil {
 			return "", "", false, err
 		}
@@ -552,7 +596,7 @@ func (u *Updater) verifyArtifact(ctx context.Context, rel *Release, asset Asset,
 		if err != nil {
 			return "", "", false, err
 		}
-		kid, err = u.verifier.Verify(rel.ManifestBytes, sigBytes, signingKeysJSON, signingKeysSig)
+		kid, err = u.verifier.Verify(u.cfg.AppName, rel.Version, rel.ManifestBytes, sigBytes, signingKeysJSON, signingKeysSig)
 		if err != nil {
 			return "", "", false, err
 		}
@@ -566,41 +610,9 @@ func (u *Updater) verifyArtifact(ctx context.Context, rel *Release, asset Asset,
 		return got, kid, true, nil
 	}
 
-	// Path C: Direct detached asset signature (<asset>.sig).
-	var sigAsset *Asset
-	if asset.SignatureURL != "" {
-		sigAsset = &Asset{
-			Name: asset.Name + ".sig",
-			URL:  asset.SignatureURL,
-			Kind: AssetKindSig,
-		}
-	} else if rel.SignatureAsset != nil {
-		sigAsset = rel.SignatureAsset
-	}
-	if sigAsset == nil {
-		return "", "", false, ErrSignatureMissing
-	}
-
-	sigBytes, err := u.downloadSignature(ctx, *sigAsset)
-	if err != nil {
-		return "", "", false, err
-	}
-	payloadBytes, err := os.ReadFile(artifactPath)
-	if err != nil {
-		return "", "", false, err
-	}
-	kid, err = u.verifier.Verify(payloadBytes, sigBytes, signingKeysJSON, signingKeysSig)
-	if err != nil {
-		return "", "", false, err
-	}
-	if strings.TrimSpace(asset.SHA256) != "" {
-		got, err := VerifySHA256(artifactPath, asset.SHA256)
-		if err != nil {
-			return "", "", false, err
-		}
-		return got, kid, true, nil
-	}
-	return SHA256Bytes(payloadBytes), kid, true, nil
+	// A release must sign either a checksums file or a manifest. A directly
+	// signed artifact is not a supported form.
+	return "", "", false, fmt.Errorf("%w: release %s signs neither a checksums file nor a manifest", ErrSignatureMissing, rel.Version)
 }
 
 func lookupChecksum(sums map[string]string, assetName string) (string, bool) {
@@ -718,6 +730,13 @@ func (u *Updater) CheckCached(ctx context.Context) (*CheckResult, error) {
 					res.UpdateAvailable = u.current.Less(latest)
 				}
 			}
+		}
+		if !u.target.IsZero() && !res.Latest.IsZero() && res.Latest.String() != u.target.String() {
+			// The cache can hold a release the pin forbids; never advertise it.
+			// The next successful refresh writes the pinned version.
+			res.Latest = Version{}
+			res.ReleaseURL = ""
+			res.UpdateAvailable = false
 		}
 	}
 

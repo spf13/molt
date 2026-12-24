@@ -3,6 +3,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -54,9 +55,24 @@ func printUsage(w io.Writer) {
 
 Commands:
   keygen     Generate an Ed25519 key pair
-  sign       Sign a release file and write a detached .sig file
+  sign       Sign one app's release file and write a detached .sig file
   verify     Verify a file against a detached .sig file and public key
-  sign-keys  Validate and sign a signing-keys.json rotation manifest`)
+  sign-keys  Validate and sign a signing-keys.json rotation manifest
+
+sign and verify require --app and --version; sign-keys requires --app. A signed
+checksums file may list only this app's files from this release: a cumulative
+file, or one covering several apps, defeats the signature.`)
+}
+
+func appVersion(app, version string) (string, molt.Version, error) {
+	if strings.TrimSpace(app) == "" {
+		return "", molt.Version{}, errors.New("--app is required")
+	}
+	ver, err := molt.ParseVersion(version)
+	if err != nil {
+		return "", molt.Version{}, fmt.Errorf("--version: %w", err)
+	}
+	return app, ver, nil
 }
 
 func runKeygen(args []string, stdout, stderr io.Writer) error {
@@ -129,6 +145,8 @@ func runSign(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	keySpec := fs.String("key", "", "private key file path or environment variable name (or env:VAR)")
 	kid := fs.String("kid", "", "signing key identifier")
+	app := fs.String("app", "", "application name the release is signed for")
+	versionFlag := fs.String("version", "", "release version the file belongs to")
 	outPath := fs.String("out", "", "signature output file path (defaults to <file>.sig)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -141,6 +159,10 @@ func runSign(args []string, stdout, stderr io.Writer) error {
 	}
 	if strings.TrimSpace(*kid) == "" {
 		return fmt.Errorf("--kid is required")
+	}
+	appName, ver, err := appVersion(*app, *versionFlag)
+	if err != nil {
+		return err
 	}
 
 	target := fs.Arg(0)
@@ -157,7 +179,7 @@ func runSign(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", target, err)
 	}
-	sigBytes, err := molt.Sign(priv, *kid, payload)
+	sigBytes, err := molt.Sign(priv, *kid, appName, ver, payload)
 	if err != nil {
 		return fmt.Errorf("signing %s: %w", target, err)
 	}
@@ -180,6 +202,8 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 	pubSpec := fs.String("pub", "", "public key file path, env:VAR, or base64/hex key")
 	sigPath := fs.String("sig", "", "detached signature file path (defaults to <file>.sig)")
 	kid := fs.String("kid", "", "expected key identifier (optional; defaults to kid in signature)")
+	app := fs.String("app", "", "application name the release was signed for")
+	versionFlag := fs.String("version", "", "release version the file belongs to")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -188,6 +212,10 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 	}
 	if strings.TrimSpace(*pubSpec) == "" {
 		return fmt.Errorf("--pub is required")
+	}
+	appName, ver, err := appVersion(*app, *versionFlag)
+	if err != nil {
+		return err
 	}
 
 	target := fs.Arg(0)
@@ -225,7 +253,7 @@ func runVerify(args []string, stdout, stderr io.Writer) error {
 	}
 
 	verifier := &molt.Verifier{PublicKeys: []molt.PublicKey{pubKey}}
-	verifiedKID, err := verifier.Verify(payload, sigBytes, nil, nil)
+	verifiedKID, err := verifier.Verify(appName, ver, payload, sigBytes, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -238,12 +266,17 @@ func runSignKeys(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	rootKeySpec := fs.String("root-key", "", "root private key file path or environment variable name (or env:VAR)")
 	rootKID := fs.String("root-kid", "", "root key identifier")
+	app := fs.String("app", "", "application name the key list is signed for")
 	outPath := fs.String("out", "", "signature output file path (defaults to <signing-keys.json>.sig)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
 		return fmt.Errorf("sign-keys requires exactly one signing-keys.json file argument")
+	}
+	appName := strings.TrimSpace(*app)
+	if appName == "" {
+		return fmt.Errorf("--app is required")
 	}
 	if strings.TrimSpace(*rootKeySpec) == "" {
 		return fmt.Errorf("--root-key is required")
@@ -257,10 +290,6 @@ func runSignKeys(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", target, err)
 	}
-	if err := validateSigningKeysDoc(docBytes); err != nil {
-		return fmt.Errorf("validating %s: %w", target, err)
-	}
-
 	privRaw, err := loadKeyMaterial(*rootKeySpec)
 	if err != nil {
 		return fmt.Errorf("loading root private key: %w", err)
@@ -270,7 +299,7 @@ func runSignKeys(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("parsing root private key: %w", err)
 	}
 
-	sigBytes, err := molt.Sign(priv, *rootKID, docBytes)
+	sigBytes, err := molt.SignSigningKeys(priv, *rootKID, appName, docBytes)
 	if err != nil {
 		return fmt.Errorf("signing %s: %w", target, err)
 	}
@@ -284,33 +313,6 @@ func runSignKeys(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("writing signature %s: %w", dst, err)
 	}
 	_, _ = fmt.Fprintf(stdout, "Signed %s -> %s (root-kid=%s)\n", target, dst, *rootKID)
-	return nil
-}
-
-func validateSigningKeysDoc(data []byte) error {
-	var doc molt.SigningKeysDoc
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return fmt.Errorf("invalid JSON: %w", err)
-	}
-	if doc.Version != 1 {
-		return fmt.Errorf("unsupported version %d (want 1)", doc.Version)
-	}
-	for i, k := range doc.Keys {
-		if _, err := molt.ParsePublicKey(k.KID, k.Pub); err != nil {
-			return fmt.Errorf("keys[%d]: %w", i, err)
-		}
-		nb, err := time.Parse(time.RFC3339, k.NotBefore)
-		if err != nil {
-			return fmt.Errorf("keys[%d] (%s) invalid not_before: %w", i, k.KID, err)
-		}
-		na, err := time.Parse(time.RFC3339, k.NotAfter)
-		if err != nil {
-			return fmt.Errorf("keys[%d] (%s) invalid not_after: %w", i, k.KID, err)
-		}
-		if na.Before(nb) {
-			return fmt.Errorf("keys[%d] (%s) not_after precedes not_before", i, k.KID)
-		}
-	}
 	return nil
 }
 

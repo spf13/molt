@@ -71,7 +71,7 @@ func newTestFixture(t *testing.T, version string) *testFixture {
 		},
 	}
 	manifestBytes, _ = json.Marshal(doc)
-	manifestSig, _ = molt.Sign(priv, "k1", manifestBytes)
+	manifestSig, _ = molt.Sign(priv, "k1", "demo", molt.MustParseVersion(version), manifestBytes)
 
 	src, err := molt.NewManifestSource(molt.ManifestConfig{
 		URL:        srv.URL + "/manifest.json",

@@ -1,9 +1,11 @@
 # molt
 
-Zero-dependency Go self-updater (`go 1.24+`) with fail-closed Ed25519 signature verification, offline-root key rotation, package-manager guards, safe archive extraction, and atomic cross-platform binary replacement.
+[Website](https://molt.spf13.com) · [Docs](https://molt.spf13.com/docs/) · [Security](https://molt.spf13.com/docs/security/) · [Go reference](https://pkg.go.dev/github.com/spf13/molt)
+
+Zero-dependency Go self-updater (`go 1.24+`) with fail-closed Ed25519 signature verification, offline-root key rotation, package-manager guards, safe archive extraction, and cross-platform binary replacement (one rename on Linux and macOS, two on Windows).
 
 - **Zero external dependencies** in root `github.com/spf13/molt` (Go standard library only).
-- **Fail-closed verification**: domain-separated Ed25519 (`"molt-v1\x00" || payload`) + constant-time SHA-256; never falls back to checksum-only.
+- **Fail-closed verification**: Ed25519 over a framed message (domain string, app name, release version, payload) + constant-time SHA-256; never falls back to checksum-only.
 - **Two-tier trust model**: Tier 1 embedded public keys (multi-key overlap rotation) and Tier 2 offline root keys delegating to time-bounded, revocable CI keys via `signing-keys.json`.
 - **Package-manager guards**: detects Homebrew, Nix, Snap, Flatpak, APT, RPM, Scoop, Winget, Mac App Store, Microsoft Store, macOS App Translocation, and `go install`.
 - **Safe archives & atomic replacement**: kernel-confined `os.Root` extraction with zip-slip/symlink/NTFS-ADS/size-cap guards, sibling atomic rename on Unix, two-step backup/rollback rename + `CleanupOld` on Windows, macOS `.app` bundle replacement (`AppBundleApplier`), Windows WiX MSI handoff (`MSIApplier`), and cross-process file locking (`flock` / `LockFileEx`).
@@ -28,6 +30,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 
@@ -59,6 +62,10 @@ func main() {
 	}
 
 	res, err := updater.Apply(context.Background())
+	if errors.Is(err, molt.ErrAlreadyCurrent) {
+		fmt.Println("Already up to date")
+		return
+	}
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -93,7 +100,7 @@ cobracmd.Notice(os.Stderr, cobracmdCfg)
 ```
 
 Supported flags:
-- `-n`, `--preview` — dry-run showing version delta, asset, manager, and verification status (zero disk writes)
+- `-n`, `--preview` — dry-run showing version delta, asset, and manager; it installs nothing (it creates and deletes a probe file to test writability). Its Verify line only says whether a signature will be required; nothing is verified until apply.
 - `--check` — check availability only
 - `--json` — machine-readable JSON on stdout
 - `-y`, `--yes` — skip interactive confirmation prompt
@@ -111,12 +118,25 @@ go run github.com/spf13/molt/cmd/moltsign keygen \
   --out-pub release.pub
 ```
 
+On Linux and macOS a private key file that does not exist yet is created
+`0600`; an existing file keeps its permissions. On Windows the file gets its
+folder's permissions instead: keep it in a directory only you can read.
+
 Sign and verify locally:
 
 ```sh
-go run github.com/spf13/molt/cmd/moltsign sign --key release.key --kid release-2026 checksums.txt
-go run github.com/spf13/molt/cmd/moltsign verify --pub release.pub --sig checksums.txt.sig checksums.txt
+go run github.com/spf13/molt/cmd/moltsign sign --key release.key --kid release-2026 --app mycli --version 1.4.0 checksums.txt
+go run github.com/spf13/molt/cmd/moltsign verify --pub release.pub --sig checksums.txt.sig --app mycli --version 1.4.0 checksums.txt
 ```
+
+`--app` must equal the application's `Config.AppName` exactly; otherwise every
+update is refused.
+
+A signed checksums file may list only this app's files from this release. A
+cumulative file brings back the old-version hole, where a file from an earlier
+release can be served as this one; a file covering several apps lets another
+app's file be served in this app's place. A repository that builds several apps
+needs one checksums file per app.
 
 ### GoReleaser `.goreleaser.yaml` snippet
 
@@ -126,7 +146,7 @@ Store the PEM private key in CI secret `MOLT_SIGNING_KEY` and add:
 signs:
   - artifacts: checksum
     cmd: go
-    args: ["run", "github.com/spf13/molt/cmd/moltsign", "sign", "--key", "env:MOLT_SIGNING_KEY", "--kid", "release-2026", "${artifact}"]
+    args: ["run", "github.com/spf13/molt/cmd/moltsign", "sign", "--key", "env:MOLT_SIGNING_KEY", "--kid", "release-2026", "--app", "{{ .ProjectName }}", "--version", "{{ .Version }}", "${artifact}"]
     signature: "${artifact}.sig"
 ```
 
@@ -136,7 +156,7 @@ Pin offline `RootKeys` in `molt.Config` and publish a root-signed `signing-keys.
 
 ```json
 {
-  "v": 1,
+  "v": 2,
   "keys": [
     {
       "kid": "ci-2026-q2",
@@ -155,8 +175,51 @@ Sign the rotation manifest offline with the root key:
 go run github.com/spf13/molt/cmd/moltsign sign-keys \
   --root-key root.key \
   --root-kid root-1 \
+  --app mycli \
   signing-keys.json
 ```
+
+## Security Notes (v0.3.0 format)
+
+A release is signed for one app name and one release version, so a signature
+made for another app, another version, a key list, or a directly signed file
+does not verify. `cfg.AppName` is required whenever signatures are on.
+
+- **Revoked keys.** A holder of a revoked key who also controls the host can
+  install anything until the latest `not_after` in any key list ever signed for
+  that key. Rotate to a new key; do not extend an old one. Expiry is checked at
+  install time, so re-sign the newest release when you rotate.
+- **Keep `not_after` short**, about 180 days.
+- **Old-style releases are refused**, rollbacks included, unless they are
+  re-signed with the v0.3.0 format. Installed older clients stay exposed until
+  the user reinstalls by hand.
+- **Directly signed files are no longer supported.** Sign a checksums file or a
+  manifest.
+- **Moving from v0.2.0.** Installed v0.2.0 clients refuse the new signatures, so
+  they cannot update themselves: users must reinstall by hand, unless the
+  publisher makes a bridge release. A bridge (built with v0.3.0, signed with the
+  v0.2.0 moltsign) is possible but fragile: v0.2.0 clients see it only while it
+  is the latest, v0.3.0 moltsign cannot sign it, and if it needs a hotfix no
+  single signature works for old and new clients. A v0.2.0 client with root
+  keys also needs the bridge to carry a key list signed by the v0.2.0 moltsign,
+  while later releases need a v2 list; on a manifest host the two lists need
+  different URLs.
+- **Root keys are the only authority** when `cfg.RootKeys` is set: the release
+  must carry a root-signed `signing-keys.json`, and `PublicKeys` are ignored.
+- **Manifests that name a checksums file** sign the file names and hashes but
+  not the OS and architecture labels. Use a signed manifest when that matters.
+
+Limits to know about:
+
+- A signed release between the installed and the latest version, or one pulled
+  since it was published, can still be offered.
+- The host can hide updates.
+- The downgrade check is off only when the current version is empty or `dev`.
+  A pinned target version is still checked, and a target of `dev` makes `New`
+  return an error.
+- Prereleases can be offered to stable users.
+- `Check`, `Plan` and the update notice show data the host supplied; it is not
+  verified until apply.
 
 ## Generic Manifest & Authenticated Sources
 
@@ -225,17 +288,6 @@ applier := &molt.MSIApplier{
 	IncludeCurrentPID:  true,
 	RelaunchExe:        `C:\Users\Alice\AppData\Local\Programs\MyApp\MyApp.exe`,
 }
-```
-
-## Local Multi-Module Development
-
-Test the root module and the `cobracmd` submodule together against local edits using a gitignored Go workspace:
-
-```sh
-go work init . ./cobracmd
-go work edit -replace github.com/spf13/molt@v0.1.0=.
-go test -race ./... ./cobracmd/...
-rm -f go.work go.work.sum
 ```
 
 ## License

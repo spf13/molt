@@ -484,9 +484,9 @@ func TestAppBundleApplier_HappyPathSequenceAndRollback(t *testing.T) {
 		// the staged rename fails, and rollback also fails, leaving targetApp absent.
 		renameCalls := 0
 		crashed := &AppBundleApplier{
-			AppPath:  appPath,
-			TeamID:   "TEAM998877",
-			pidFn:    func() int { return 1111 },
+			AppPath: appPath,
+			TeamID:  "TEAM998877",
+			pidFn:   func() int { return 1111 },
 			runner: func(_ context.Context, name string, args ...string) ([]byte, error) {
 				if name == "ditto" {
 					createFakeAppBundle(t, filepath.Join(args[len(args)-1], "MyApp.app"), "v2-aborted")
@@ -523,9 +523,9 @@ func TestAppBundleApplier_HappyPathSequenceAndRollback(t *testing.T) {
 
 		// Next update restores the lone numeric .old backup before staging and then swaps.
 		recovered := &AppBundleApplier{
-			AppPath:  appPath,
-			TeamID:   "TEAM998877",
-			pidFn:    func() int { return 3333 },
+			AppPath: appPath,
+			TeamID:  "TEAM998877",
+			pidFn:   func() int { return 3333 },
 			runner: func(_ context.Context, name string, args ...string) ([]byte, error) {
 				if name == "ditto" {
 					createFakeAppBundle(t, filepath.Join(args[len(args)-1], "MyApp.app"), "v2-new")

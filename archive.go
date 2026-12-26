@@ -306,7 +306,6 @@ func (l *streamLimitReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-
 func copyExtractBounded(dst io.Writer, src io.Reader, remaining int64, buf []byte) (int64, error) {
 	if remaining < 0 {
 		return 0, ErrExtractTooLarge

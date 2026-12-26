@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -342,6 +343,52 @@ func TestSafeHTTPClientDefaultTimeoutAndDownloadStreaming(t *testing.T) {
 	}
 	if _, err := shortSrc.Latest(t.Context(), CheckRequest{}); err == nil {
 		t.Fatalf("ManifestSource.Latest unexpectedly succeeded against stalled body")
+	}
+}
+
+func TestDownloadBodyIdleTimeout(t *testing.T) {
+	old := downloadIdleTimeout
+	downloadIdleTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { downloadIdleTimeout = old })
+
+	releaseStall := make(chan struct{})
+	stallSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-releaseStall
+	}))
+	t.Cleanup(func() {
+		select {
+		case <-releaseStall:
+		default:
+			close(releaseStall)
+		}
+		stallSrv.Close()
+	})
+
+	src, err := NewManifestSource(ManifestConfig{
+		URL:        stallSrv.URL + "/manifest.json",
+		HTTPClient: stallSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewManifestSource: %v", err)
+	}
+
+	start := time.Now()
+	rc, err := src.Open(t.Context(), Asset{Name: "asset.bin", URL: stallSrv.URL + "/asset.bin"})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	_, err = io.ReadAll(rc)
+	if err == nil {
+		t.Fatal("expected stalled download body to fail after idle timeout")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("stalled body read took %v, want ~100ms idle timeout", elapsed)
 	}
 }
 

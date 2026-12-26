@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -109,6 +110,67 @@ func cloneHTTPClient(base *http.Client, allowInsecureHTTP bool) *http.Client {
 		return nil
 	}
 	return &c
+}
+
+// downloadIdleTimeout bounds how long reading a download body may stall without
+// receiving bytes. Total transfer time stays unlimited while bytes flow. Test seam.
+var downloadIdleTimeout = defaultHTTPTimeout
+
+type idleTimeoutBody struct {
+	rc      io.ReadCloser
+	timeout time.Duration
+	mu      sync.Mutex
+	timer   *time.Timer
+	closed  bool
+}
+
+// withIdleTimeout wraps a response body so a stalled Read fails after timeout by
+// closing the underlying body. Each Read that receives bytes resets the timer.
+func withIdleTimeout(rc io.ReadCloser, timeout time.Duration) io.ReadCloser {
+	if timeout <= 0 {
+		timeout = defaultHTTPTimeout
+	}
+	b := &idleTimeoutBody{rc: rc, timeout: timeout}
+	b.timer = time.AfterFunc(timeout, b.expire)
+	return b
+}
+
+func (b *idleTimeoutBody) expire() {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return
+	}
+	b.closed = true
+	b.mu.Unlock()
+	_ = b.rc.Close()
+}
+
+func (b *idleTimeoutBody) Read(p []byte) (int, error) {
+	n, err := b.rc.Read(p)
+	b.mu.Lock()
+	if err != nil {
+		if !b.closed {
+			b.closed = true
+			b.timer.Stop()
+		}
+	} else if n > 0 && !b.closed {
+		b.timer.Reset(b.timeout)
+	}
+	b.mu.Unlock()
+	return n, err
+}
+
+func (b *idleTimeoutBody) Close() error {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil
+	}
+	b.closed = true
+	b.timer.Stop()
+	b.mu.Unlock()
+	return b.rc.Close()
 }
 
 func readBounded(r io.Reader, maxBytes int64) ([]byte, error) {

@@ -191,7 +191,7 @@ func (s *ManifestSource) Open(ctx context.Context, asset Asset) (io.ReadCloser, 
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf("downloading %s: %w", asset.Name, &httpStatusError{URL: asset.URL, StatusCode: resp.StatusCode})
 	}
-	return resp.Body, nil
+	return withIdleTimeout(resp.Body, downloadIdleTimeout), nil
 }
 
 func (s *ManifestSource) newRequest(ctx context.Context, rawURL, etag string) (*http.Request, error) {

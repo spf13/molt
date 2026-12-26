@@ -344,7 +344,7 @@ func (a *AppBundleApplier) Apply(ctx context.Context, staged StagedUpdate) error
 
 	if wasRunning || a.Relaunch {
 		if out, err := a.run(ctx, "open", "-n", targetApp); err != nil {
-			return fmt.Errorf("relaunching %s: %w (%s)", targetApp, err, strings.TrimSpace(string(out)))
+			return fmt.Errorf("%w: relaunching %s: %w (%s)", ErrRelaunchFailed, targetApp, err, strings.TrimSpace(string(out)))
 		}
 	}
 	return nil

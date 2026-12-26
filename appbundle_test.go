@@ -434,6 +434,43 @@ func TestAppBundleApplier_HappyPathSequenceAndRollback(t *testing.T) {
 		}
 	})
 
+	t.Run("relaunch failure returns ErrRelaunchFailed after swap", func(t *testing.T) {
+		tmp := t.TempDir()
+		appPath := filepath.Join(tmp, "MyApp.app")
+		createFakeAppBundle(t, appPath, "v1-old")
+		zipPath := filepath.Join(tmp, "MyApp-v2.zip")
+		if err := os.WriteFile(zipPath, []byte("zip"), 0o644); err != nil {
+			t.Fatalf("write zip: %v", err)
+		}
+
+		a := &AppBundleApplier{
+			AppPath:  appPath,
+			TeamID:   "TEAM998877",
+			Relaunch: true,
+			pidFn:    func() int { return 9999 },
+			runner: func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name == "ditto" {
+					createFakeAppBundle(t, filepath.Join(args[len(args)-1], "MyApp.app"), "v2-new")
+				}
+				if name == "open" {
+					return nil, errors.New("launchservices unavailable")
+				}
+				return nil, nil
+			},
+		}
+
+		err := a.Apply(t.Context(), StagedUpdate{FilePath: zipPath, Target: Target{ExecutablePath: appPath}})
+		if !errors.Is(err, ErrRelaunchFailed) {
+			t.Fatalf("Apply err = %v, want ErrRelaunchFailed", err)
+		}
+		if !strings.Contains(err.Error(), "launchservices unavailable") {
+			t.Fatalf("Apply err = %v, want wrapped open error", err)
+		}
+		if got := readAppMarker(t, appPath); got != "v2-new" {
+			t.Fatalf("live .app marker = %q, want v2-new", got)
+		}
+	})
+
 	t.Run("rollback restores live .app if second rename fails", func(t *testing.T) {
 		tmp := t.TempDir()
 		appPath := filepath.Join(tmp, "MyApp.app")

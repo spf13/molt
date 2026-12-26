@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -268,4 +269,53 @@ func TestCheckCachedSuppressedSkipsManagerDetection(t *testing.T) {
 	if detectCalls != 0 {
 		t.Fatalf("suppressed CheckCached called detectManager %d times, want 0", detectCalls)
 	}
+}
+func TestCheckCachedConcurrentWaitDoesNotPanic(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":"v0.2.0","assets":[{"name":"myapp-linux-amd64"}]}`))
+	}))
+	defer srv.Close()
+
+	src, err := NewManifestSource(ManifestConfig{
+		URL:        srv.URL + "/manifest.json",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewManifestSource: %v", err)
+	}
+	pub, _, _ := GenerateKeypair()
+	u, err := New(Config{
+		AppName:        "myapp",
+		CurrentVersion: "v0.1.0",
+		Source:         src,
+		PublicKeys:     []PublicKey{{KID: "k1", Key: pub}},
+		CacheDir:       t.TempDir(),
+		CacheTTL:       time.Nanosecond,
+		IsTerminal:     func() bool { return true },
+		Getenv:         func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	const iterations = 2000
+	var wg sync.WaitGroup
+	wg.Add(5)
+	go func() {
+		defer wg.Done()
+		for range iterations {
+			_, _ = u.CheckCached(t.Context())
+		}
+	}()
+	for range 4 {
+		go func() {
+			defer wg.Done()
+			for range iterations {
+				u.Wait()
+			}
+		}()
+	}
+	wg.Wait()
+	u.Wait()
 }

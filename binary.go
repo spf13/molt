@@ -170,7 +170,7 @@ func CleanupOld(exePath string) error {
 			continue
 		}
 		name := entry.Name()
-		if strings.HasPrefix(name, oldPrefix) {
+		if suffix, ok := strings.CutPrefix(name, oldPrefix); ok && isAllDigits(suffix) {
 			if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				errs = append(errs, err)
 			}

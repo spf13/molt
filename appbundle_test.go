@@ -513,13 +513,15 @@ func TestAppBundleApplier_HappyPathSequenceAndRollback(t *testing.T) {
 		}
 		staleNew := filepath.Join(tmp, ".MyApp.app.new.2222")
 		staleExtract := filepath.Join(tmp, ".molt-app-extract-stale")
-		for _, p := range []string{staleNew, staleExtract} {
+		userOld := filepath.Join(tmp, ".MyApp.app.old.manual")
+		userNew := filepath.Join(tmp, ".MyApp.app.new.draft")
+		for _, p := range []string{staleNew, staleExtract, userOld, userNew} {
 			if err := os.MkdirAll(p, 0o700); err != nil {
 				t.Fatalf("create stale sibling %s: %v", p, err)
 			}
 		}
 
-		// Next update restores the lone .old backup before staging and then swaps.
+		// Next update restores the lone numeric .old backup before staging and then swaps.
 		recovered := &AppBundleApplier{
 			AppPath:  appPath,
 			TeamID:   "TEAM998877",
@@ -540,6 +542,11 @@ func TestAppBundleApplier_HappyPathSequenceAndRollback(t *testing.T) {
 		for _, leftover := range []string{oldBackup, staleNew, staleExtract, filepath.Join(tmp, ".MyApp.app.old.3333")} {
 			if _, err := os.Lstat(leftover); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("leftover %s still exists (err=%v)", leftover, err)
+			}
+		}
+		for _, preserved := range []string{userOld, userNew} {
+			if _, err := os.Lstat(preserved); err != nil {
+				t.Fatalf("user file %s was removed: %v", preserved, err)
 			}
 		}
 	})

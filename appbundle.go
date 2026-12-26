@@ -186,7 +186,7 @@ func (a *AppBundleApplier) recoverSiblings(parentDir, targetApp string) error {
 	if _, statErr := os.Lstat(targetApp); errors.Is(statErr, os.ErrNotExist) {
 		var backups []string
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), oldPrefix) {
+			if suffix, ok := strings.CutPrefix(entry.Name(), oldPrefix); ok && isAllDigits(suffix) {
 				backups = append(backups, filepath.Join(parentDir, entry.Name()))
 			}
 		}
@@ -198,7 +198,9 @@ func (a *AppBundleApplier) recoverSiblings(parentDir, targetApp string) error {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if strings.HasPrefix(name, oldPrefix) || strings.HasPrefix(name, newPrefix) || strings.HasPrefix(name, ".molt-app-extract-") {
+		oldSuffix, isOld := strings.CutPrefix(name, oldPrefix)
+		newSuffix, isNew := strings.CutPrefix(name, newPrefix)
+		if (isOld && isAllDigits(oldSuffix)) || (isNew && isAllDigits(newSuffix)) || strings.HasPrefix(name, ".molt-app-extract-") {
 			_ = os.RemoveAll(filepath.Join(parentDir, name))
 		}
 	}

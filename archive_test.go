@@ -261,3 +261,80 @@ func TestArchiveSafetyRejections(t *testing.T) {
 		}
 	})
 }
+
+func TestExtractRawRejectsMislabeledArchives(t *testing.T) {
+	t.Run("gzip bytes named as raw asset refused", func(t *testing.T) {
+		tmp := t.TempDir()
+		asset := filepath.Join(tmp, "demo-linux")
+		tpath := filepath.Join(tmp, "demo.tar.gz")
+		writeTarGz(t, tpath, []struct {
+			hdr  *tar.Header
+			body []byte
+		}{
+			{
+				hdr:  &tar.Header{Name: "demo", Mode: 0o755, Size: 4, Typeflag: tar.TypeReg},
+				body: []byte("bin\n"),
+			},
+		})
+		gzBytes, err := os.ReadFile(tpath)
+		if err != nil {
+			t.Fatalf("read tar.gz: %v", err)
+		}
+		if err := os.WriteFile(asset, gzBytes, 0o644); err != nil {
+			t.Fatalf("write asset: %v", err)
+		}
+		outDir := filepath.Join(tmp, "out")
+		_, err = Extract(asset, outDir, AssetFormatRaw, "demo", 1<<20)
+		if err == nil {
+			t.Fatal("expected error for gzip bytes passed as raw asset")
+		}
+		entries, _ := os.ReadDir(outDir)
+		if len(entries) != 0 {
+			t.Fatalf("expected no files installed, got %d", len(entries))
+		}
+	})
+
+	t.Run("zip bytes named as raw asset refused", func(t *testing.T) {
+		tmp := t.TempDir()
+		zpath := filepath.Join(tmp, "demo.zip")
+		writeZip(t, zpath, []struct {
+			name string
+			mode os.FileMode
+			body []byte
+		}{
+			{name: "demo", mode: 0o755, body: []byte("bin")},
+		})
+		zipBytes, err := os.ReadFile(zpath)
+		if err != nil {
+			t.Fatalf("read zip: %v", err)
+		}
+		asset := filepath.Join(tmp, "demo-linux")
+		if err := os.WriteFile(asset, zipBytes, 0o644); err != nil {
+			t.Fatalf("write asset: %v", err)
+		}
+		_, err = Extract(asset, filepath.Join(tmp, "out"), AssetFormatRaw, "demo", 1<<20)
+		if err == nil {
+			t.Fatal("expected error for zip bytes passed as raw asset")
+		}
+	})
+
+	t.Run("plain raw executable still extracted", func(t *testing.T) {
+		tmp := t.TempDir()
+		asset := filepath.Join(tmp, "demo-linux")
+		want := []byte("\x7fELFfake-binary")
+		if err := os.WriteFile(asset, want, 0o644); err != nil {
+			t.Fatalf("write asset: %v", err)
+		}
+		got, err := Extract(asset, filepath.Join(tmp, "out"), AssetFormatRaw, "demo", 1<<20)
+		if err != nil {
+			t.Fatalf("Extract: %v", err)
+		}
+		data, err := os.ReadFile(got)
+		if err != nil {
+			t.Fatalf("read extracted: %v", err)
+		}
+		if !bytes.Equal(data, want) {
+			t.Fatalf("extracted bytes = %q, want %q", data, want)
+		}
+	})
+}

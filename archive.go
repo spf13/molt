@@ -61,6 +61,21 @@ func extractRaw(srcPath, destDir, binaryName string, maxBytes int64) (string, er
 	}
 	defer func() { _ = src.Close() }()
 
+	var magic [4]byte
+	n, err := io.ReadFull(src, magic[:])
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return "", err
+	}
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	if n >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+		return "", fmt.Errorf("molt: %s is a gzip archive, not a raw executable; refusing to install it", filepath.Base(srcPath))
+	}
+	if n >= 4 && magic[0] == 'P' && magic[1] == 'K' && magic[2] == 0x03 && magic[3] == 0x04 {
+		return "", fmt.Errorf("molt: %s is a zip archive, not a raw executable; refusing to install it", filepath.Base(srcPath))
+	}
+
 	root, err := os.OpenRoot(destDir)
 	if err != nil {
 		return "", err

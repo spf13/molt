@@ -471,6 +471,79 @@ func TestAppBundleApplier_HappyPathSequenceAndRollback(t *testing.T) {
 		}
 	})
 
+	t.Run("recovers stale .old sibling and sweeps leftovers after a crash between renames", func(t *testing.T) {
+		tmp := t.TempDir()
+		appPath := filepath.Join(tmp, "MyApp.app")
+		createFakeAppBundle(t, appPath, "v1-original")
+		zipPath := filepath.Join(tmp, "MyApp-v2.zip")
+		if err := os.WriteFile(zipPath, []byte("zip"), 0o644); err != nil {
+			t.Fatalf("write zip: %v", err)
+		}
+
+		// Simulate a crash between the two swap renames: the backup rename succeeds,
+		// the staged rename fails, and rollback also fails, leaving targetApp absent.
+		renameCalls := 0
+		crashed := &AppBundleApplier{
+			AppPath:  appPath,
+			TeamID:   "TEAM998877",
+			pidFn:    func() int { return 1111 },
+			runner: func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name == "ditto" {
+					createFakeAppBundle(t, filepath.Join(args[len(args)-1], "MyApp.app"), "v2-aborted")
+				}
+				return nil, nil
+			},
+			renameFn: func(oldpath, newpath string) error {
+				renameCalls++
+				if renameCalls >= 2 {
+					return errors.New("simulated crash between renames")
+				}
+				return os.Rename(oldpath, newpath)
+			},
+		}
+		if err := crashed.Apply(t.Context(), StagedUpdate{FilePath: zipPath, Target: Target{ExecutablePath: appPath}}); err == nil {
+			t.Fatal("expected first Apply to fail mid-swap")
+		}
+		if _, err := os.Lstat(appPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected targetApp missing after simulated crash, stat err=%v", err)
+		}
+		oldBackup := filepath.Join(tmp, ".MyApp.app.old.1111")
+		if _, err := os.Lstat(oldBackup); err != nil {
+			t.Fatalf("expected backup %s after simulated crash: %v", oldBackup, err)
+		}
+		staleNew := filepath.Join(tmp, ".MyApp.app.new.2222")
+		staleExtract := filepath.Join(tmp, ".molt-app-extract-stale")
+		for _, p := range []string{staleNew, staleExtract} {
+			if err := os.MkdirAll(p, 0o700); err != nil {
+				t.Fatalf("create stale sibling %s: %v", p, err)
+			}
+		}
+
+		// Next update restores the lone .old backup before staging and then swaps.
+		recovered := &AppBundleApplier{
+			AppPath:  appPath,
+			TeamID:   "TEAM998877",
+			pidFn:    func() int { return 3333 },
+			runner: func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name == "ditto" {
+					createFakeAppBundle(t, filepath.Join(args[len(args)-1], "MyApp.app"), "v2-new")
+				}
+				return nil, nil
+			},
+		}
+		if err := recovered.Apply(t.Context(), StagedUpdate{FilePath: zipPath, Target: Target{ExecutablePath: appPath}}); err != nil {
+			t.Fatalf("recovery Apply: %v", err)
+		}
+		if got := readAppMarker(t, appPath); got != "v2-new" {
+			t.Fatalf("live .app marker = %q, want v2-new", got)
+		}
+		for _, leftover := range []string{oldBackup, staleNew, staleExtract, filepath.Join(tmp, ".MyApp.app.old.3333")} {
+			if _, err := os.Lstat(leftover); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("leftover %s still exists (err=%v)", leftover, err)
+			}
+		}
+	})
+
 	t.Run("rollback restores live .app if second rename fails", func(t *testing.T) {
 		tmp := t.TempDir()
 		appPath := filepath.Join(tmp, "MyApp.app")

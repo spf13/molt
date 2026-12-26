@@ -171,6 +171,40 @@ func (a *AppBundleApplier) pid() int {
 	return os.Getpid()
 }
 
+// recoverSiblings cleans up staging, extraction, and backup siblings left by a
+// crashed update. If targetApp is missing and exactly one .<app>.old.* backup
+// remains, that backup is restored to targetApp before any staging begins.
+// Callers hold the update lock, so no other molt updater owns these siblings.
+func (a *AppBundleApplier) recoverSiblings(parentDir, targetApp string) error {
+	appBase := filepath.Base(targetApp)
+	oldPrefix := "." + appBase + ".old."
+	newPrefix := "." + appBase + ".new."
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		return fmt.Errorf("scanning %s for stale update siblings: %w", parentDir, err)
+	}
+	if _, statErr := os.Lstat(targetApp); errors.Is(statErr, os.ErrNotExist) {
+		var backups []string
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), oldPrefix) {
+				backups = append(backups, filepath.Join(parentDir, entry.Name()))
+			}
+		}
+		if len(backups) == 1 {
+			if err := os.Rename(backups[0], targetApp); err != nil {
+				return fmt.Errorf("restoring previous app bundle %s: %w", backups[0], err)
+			}
+		}
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, oldPrefix) || strings.HasPrefix(name, newPrefix) || strings.HasPrefix(name, ".molt-app-extract-") {
+			_ = os.RemoveAll(filepath.Join(parentDir, name))
+		}
+	}
+	return nil
+}
+
 // CanApply verifies platform support, rejects macOS App Translocation before any
 // download, checks target parent directory writability, and validates TeamID.
 func (a *AppBundleApplier) CanApply(ctx context.Context, target Target) error {
@@ -266,6 +300,10 @@ func (a *AppBundleApplier) Apply(ctx context.Context, staged StagedUpdate) error
 		if err := validateAppleTeamID(a.TeamID); err != nil {
 			return err
 		}
+	}
+
+	if err := a.recoverSiblings(parentDir, targetApp); err != nil {
+		return err
 	}
 
 	if _, err := os.Stat(staged.FilePath); err != nil {

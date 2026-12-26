@@ -244,6 +244,28 @@ func TestArchiveSafetyRejections(t *testing.T) {
 		}
 	})
 
+	t.Run("tar decompressed stream exceeds MaxExtractBytes via headers", func(t *testing.T) {
+		tmp := t.TempDir()
+		tpath := filepath.Join(tmp, "headers.tar.gz")
+		entries := make([]struct {
+			hdr  *tar.Header
+			body []byte
+		}, 64)
+		for i := range entries {
+			entries[i] = struct {
+				hdr  *tar.Header
+				body []byte
+			}{
+				hdr: &tar.Header{Name: fmt.Sprintf("d%02d/", i), Typeflag: tar.TypeDir, Mode: 0o755},
+			}
+		}
+		writeTarGz(t, tpath, entries)
+		_, err := Extract(tpath, filepath.Join(tmp, "out"), AssetFormatTarGz, "app", 4096)
+		if !errors.Is(err, ErrExtractTooLarge) {
+			t.Fatalf("got err=%v, want ErrExtractTooLarge", err)
+		}
+	})
+
 	t.Run("tar symlink targeting colon ADS path refused", func(t *testing.T) {
 		tmp := t.TempDir()
 		tpath := filepath.Join(tmp, "ads-sym.tar.gz")

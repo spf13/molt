@@ -117,7 +117,7 @@ func extractTarGz(archivePath, destDir string, maxBytes int64) error {
 	}
 	defer func() { _ = root.Close() }()
 
-	tr := tar.NewReader(gz)
+	tr := tar.NewReader(&streamLimitReader{r: gz, limit: maxBytes})
 	var total int64
 	entries := 0
 	copyBuf := make([]byte, 32*1024)
@@ -281,6 +281,31 @@ func extractZip(archivePath, destDir string, maxBytes int64) error {
 type writerOnly struct {
 	io.Writer
 }
+
+// streamLimitReader fails with ErrExtractTooLarge once the total bytes read from
+// r exceed limit, bounding the whole decompressed tar stream (headers included),
+// not just extracted regular-file content.
+type streamLimitReader struct {
+	r     io.Reader
+	limit int64
+	read  int64
+}
+
+func (l *streamLimitReader) Read(p []byte) (int, error) {
+	if l.read > l.limit {
+		return 0, ErrExtractTooLarge
+	}
+	if rem := l.limit + 1 - l.read; int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := l.r.Read(p)
+	l.read += int64(n)
+	if l.read > l.limit {
+		return n, ErrExtractTooLarge
+	}
+	return n, err
+}
+
 
 func copyExtractBounded(dst io.Writer, src io.Reader, remaining int64, buf []byte) (int64, error) {
 	if remaining < 0 {

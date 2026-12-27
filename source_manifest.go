@@ -44,6 +44,9 @@ type ManifestSource struct {
 	cfg            ManifestConfig
 	client         *http.Client
 	downloadClient *http.Client
+	// downloadIdleTimeout bounds how long reading a download body may stall
+	// without receiving bytes. Total transfer time stays unlimited while bytes flow.
+	downloadIdleTimeout time.Duration
 }
 
 // NewManifestSource constructs a zero-dependency ManifestSource.
@@ -56,9 +59,10 @@ func NewManifestSource(cfg ManifestConfig) (*ManifestSource, error) {
 		return nil, err
 	}
 	return &ManifestSource{
-		cfg:            cfg,
-		client:         safeHTTPClient(cfg.HTTPClient, cfg.AllowInsecureHTTP),
-		downloadClient: safeDownloadClient(cfg.HTTPClient, cfg.AllowInsecureHTTP),
+		cfg:                 cfg,
+		client:              safeHTTPClient(cfg.HTTPClient, cfg.AllowInsecureHTTP),
+		downloadClient:      safeDownloadClient(cfg.HTTPClient, cfg.AllowInsecureHTTP),
+		downloadIdleTimeout: defaultHTTPTimeout,
 	}, nil
 }
 
@@ -191,7 +195,7 @@ func (s *ManifestSource) Open(ctx context.Context, asset Asset) (io.ReadCloser, 
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf("downloading %s: %w", asset.Name, &httpStatusError{URL: asset.URL, StatusCode: resp.StatusCode})
 	}
-	return withIdleTimeout(resp.Body, downloadIdleTimeout), nil
+	return withIdleTimeout(resp.Body, s.downloadIdleTimeout), nil
 }
 
 func (s *ManifestSource) newRequest(ctx context.Context, rawURL, etag string) (*http.Request, error) {

@@ -129,8 +129,8 @@ go run github.com/spf13/molt/cmd/moltsign sign --key release.key --kid release-2
 go run github.com/spf13/molt/cmd/moltsign verify --pub release.pub --sig checksums.txt.sig --app mycli --version 1.4.0 checksums.txt
 ```
 
-`--app` must equal the application's `Config.AppName` exactly; otherwise every
-update is refused.
+`--app` must equal the application's `Config.AppName` after trimming surrounding
+whitespace; otherwise every update is refused.
 
 A signed checksums file may list only this app's files from this release. A
 cumulative file brings back the old-version hole, where a file from an earlier

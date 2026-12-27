@@ -112,10 +112,6 @@ func cloneHTTPClient(base *http.Client, allowInsecureHTTP bool) *http.Client {
 	return &c
 }
 
-// downloadIdleTimeout bounds how long reading a download body may stall without
-// receiving bytes. Total transfer time stays unlimited while bytes flow. Test seam.
-var downloadIdleTimeout = defaultHTTPTimeout
-
 type idleTimeoutBody struct {
 	rc      io.ReadCloser
 	timeout time.Duration
@@ -126,6 +122,8 @@ type idleTimeoutBody struct {
 
 // withIdleTimeout wraps a response body so a stalled Read fails after timeout by
 // closing the underlying body. Each Read that receives bytes resets the timer.
+// rc.Close MUST unblock any in-flight rc.Read (net/http response bodies do), or
+// the timeout goroutine cannot interrupt a stalled Read.
 func withIdleTimeout(rc io.ReadCloser, timeout time.Duration) io.ReadCloser {
 	if timeout <= 0 {
 		timeout = defaultHTTPTimeout

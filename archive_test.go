@@ -285,9 +285,9 @@ func TestArchiveSafetyRejections(t *testing.T) {
 }
 
 func TestExtractRawRejectsMislabeledArchives(t *testing.T) {
-	t.Run("gzip bytes named as raw asset refused", func(t *testing.T) {
+	var gzipBytes, zipBytes []byte
+	{
 		tmp := t.TempDir()
-		asset := filepath.Join(tmp, "demo-linux")
 		tpath := filepath.Join(tmp, "demo.tar.gz")
 		writeTarGz(t, tpath, []struct {
 			hdr  *tar.Header
@@ -298,25 +298,12 @@ func TestExtractRawRejectsMislabeledArchives(t *testing.T) {
 				body: []byte("bin\n"),
 			},
 		})
-		gzBytes, err := os.ReadFile(tpath)
-		if err != nil {
+		var err error
+		if gzipBytes, err = os.ReadFile(tpath); err != nil {
 			t.Fatalf("read tar.gz: %v", err)
 		}
-		if err := os.WriteFile(asset, gzBytes, 0o644); err != nil {
-			t.Fatalf("write asset: %v", err)
-		}
-		outDir := filepath.Join(tmp, "out")
-		_, err = Extract(asset, outDir, AssetFormatRaw, "demo", 1<<20)
-		if err == nil {
-			t.Fatal("expected error for gzip bytes passed as raw asset")
-		}
-		entries, _ := os.ReadDir(outDir)
-		if len(entries) != 0 {
-			t.Fatalf("expected no files installed, got %d", len(entries))
-		}
-	})
-
-	t.Run("zip bytes named as raw asset refused", func(t *testing.T) {
+	}
+	{
 		tmp := t.TempDir()
 		zpath := filepath.Join(tmp, "demo.zip")
 		writeZip(t, zpath, []struct {
@@ -326,19 +313,39 @@ func TestExtractRawRejectsMislabeledArchives(t *testing.T) {
 		}{
 			{name: "demo", mode: 0o755, body: []byte("bin")},
 		})
-		zipBytes, err := os.ReadFile(zpath)
-		if err != nil {
+		var err error
+		if zipBytes, err = os.ReadFile(zpath); err != nil {
 			t.Fatalf("read zip: %v", err)
 		}
-		asset := filepath.Join(tmp, "demo-linux")
-		if err := os.WriteFile(asset, zipBytes, 0o644); err != nil {
-			t.Fatalf("write asset: %v", err)
-		}
-		_, err = Extract(asset, filepath.Join(tmp, "out"), AssetFormatRaw, "demo", 1<<20)
-		if err == nil {
-			t.Fatal("expected error for zip bytes passed as raw asset")
-		}
-	})
+	}
+
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{name: "gzip archive", data: gzipBytes},
+		{name: "zip archive", data: zipBytes},
+		{name: "empty zip archive", data: []byte{'P', 'K', 0x05, 0x06, 0, 0, 0, 0}},
+		{name: "spanned zip archive", data: []byte{'P', 'K', 0x07, 0x08, 0, 0, 0, 0}},
+		{name: "bzip2 archive", data: []byte{'B', 'Z', 'h', '9', 0x31, 0x41, 0x59}},
+		{name: "xz archive", data: []byte{0xfd, '7', 'z', 'X', 'Z', 0x00, 0x00}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+" named as raw asset refused", func(t *testing.T) {
+			tmp := t.TempDir()
+			asset := filepath.Join(tmp, "demo-linux")
+			if err := os.WriteFile(asset, tc.data, 0o644); err != nil {
+				t.Fatalf("write asset: %v", err)
+			}
+			outDir := filepath.Join(tmp, "out")
+			if _, err := Extract(asset, outDir, AssetFormatRaw, "demo", 1<<20); err == nil {
+				t.Fatalf("expected error for %s passed as raw asset", tc.name)
+			}
+			if entries, _ := os.ReadDir(outDir); len(entries) != 0 {
+				t.Fatalf("expected no files installed, got %d", len(entries))
+			}
+		})
+	}
 
 	t.Run("plain raw executable still extracted", func(t *testing.T) {
 		tmp := t.TempDir()

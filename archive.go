@@ -61,7 +61,7 @@ func extractRaw(srcPath, destDir, binaryName string, maxBytes int64) (string, er
 	}
 	defer func() { _ = src.Close() }()
 
-	var magic [4]byte
+	var magic [6]byte
 	n, err := io.ReadFull(src, magic[:])
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return "", err
@@ -72,8 +72,15 @@ func extractRaw(srcPath, destDir, binaryName string, maxBytes int64) (string, er
 	if n >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
 		return "", fmt.Errorf("molt: %s is a gzip archive, not a raw executable; refusing to install it", filepath.Base(srcPath))
 	}
-	if n >= 4 && magic[0] == 'P' && magic[1] == 'K' && magic[2] == 0x03 && magic[3] == 0x04 {
+	if n >= 4 && magic[0] == 'P' && magic[1] == 'K' &&
+		((magic[2] == 0x03 && magic[3] == 0x04) || (magic[2] == 0x05 && magic[3] == 0x06) || (magic[2] == 0x07 && magic[3] == 0x08)) {
 		return "", fmt.Errorf("molt: %s is a zip archive, not a raw executable; refusing to install it", filepath.Base(srcPath))
+	}
+	if n >= 3 && magic[0] == 'B' && magic[1] == 'Z' && magic[2] == 'h' {
+		return "", fmt.Errorf("molt: %s is an unsupported compressed archive (bzip2), not a raw executable; refusing to install it", filepath.Base(srcPath))
+	}
+	if n >= 6 && magic[0] == 0xfd && magic[1] == '7' && magic[2] == 'z' && magic[3] == 'X' && magic[4] == 'Z' && magic[5] == 0x00 {
+		return "", fmt.Errorf("molt: %s is an unsupported compressed archive (xz), not a raw executable; refusing to install it", filepath.Base(srcPath))
 	}
 
 	root, err := os.OpenRoot(destDir)

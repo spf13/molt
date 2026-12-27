@@ -347,10 +347,6 @@ func TestSafeHTTPClientDefaultTimeoutAndDownloadStreaming(t *testing.T) {
 }
 
 func TestDownloadBodyIdleTimeout(t *testing.T) {
-	old := downloadIdleTimeout
-	downloadIdleTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { downloadIdleTimeout = old })
-
 	releaseStall := make(chan struct{})
 	stallSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -375,6 +371,7 @@ func TestDownloadBodyIdleTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewManifestSource: %v", err)
 	}
+	src.downloadIdleTimeout = 100 * time.Millisecond
 
 	start := time.Now()
 	rc, err := src.Open(t.Context(), Asset{Name: "asset.bin", URL: stallSrv.URL + "/asset.bin"})

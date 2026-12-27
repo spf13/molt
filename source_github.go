@@ -36,6 +36,9 @@ type GitHubSource struct {
 	baseURL        *url.URL
 	client         *http.Client
 	downloadClient *http.Client
+	// downloadIdleTimeout bounds how long reading a download body may stall
+	// without receiving bytes. Total transfer time stays unlimited while bytes flow.
+	downloadIdleTimeout time.Duration
 }
 
 // NewGitHubSource constructs a zero-dependency GitHub Releases Source.
@@ -54,11 +57,12 @@ func NewGitHubSource(cfg GitHubConfig) (*GitHubSource, error) {
 		return nil, err
 	}
 	return &GitHubSource{
-		cfg:            cfg,
-		base:           base,
-		baseURL:        baseURL,
-		client:         safeHTTPClient(cfg.HTTPClient, cfg.AllowInsecureHTTP),
-		downloadClient: safeDownloadClient(cfg.HTTPClient, cfg.AllowInsecureHTTP),
+		cfg:                 cfg,
+		base:                base,
+		baseURL:             baseURL,
+		client:              safeHTTPClient(cfg.HTTPClient, cfg.AllowInsecureHTTP),
+		downloadClient:      safeDownloadClient(cfg.HTTPClient, cfg.AllowInsecureHTTP),
+		downloadIdleTimeout: defaultHTTPTimeout,
 	}, nil
 }
 
@@ -310,7 +314,7 @@ func (s *GitHubSource) Open(ctx context.Context, asset Asset) (io.ReadCloser, er
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf("downloading %s: %w", asset.Name, &httpStatusError{URL: asset.URL, StatusCode: resp.StatusCode})
 	}
-	return withIdleTimeout(resp.Body, downloadIdleTimeout), nil
+	return withIdleTimeout(resp.Body, s.downloadIdleTimeout), nil
 }
 
 func (s *GitHubSource) newRequest(ctx context.Context, rawURL, etag, accept string) (*http.Request, error) {

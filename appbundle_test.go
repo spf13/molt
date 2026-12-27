@@ -482,11 +482,13 @@ func TestAppBundleApplier_HappyPathSequenceAndRollback(t *testing.T) {
 
 		// Simulate a crash between the two swap renames: the backup rename succeeds,
 		// the staged rename fails, and rollback also fails, leaving targetApp absent.
+		lockPath := filepath.Join(tmp, "update.lock")
 		renameCalls := 0
 		crashed := &AppBundleApplier{
-			AppPath: appPath,
-			TeamID:  "TEAM998877",
-			pidFn:   func() int { return 1111 },
+			AppPath:  appPath,
+			TeamID:   "TEAM998877",
+			LockPath: lockPath,
+			pidFn:    func() int { return 1111 },
 			runner: func(_ context.Context, name string, args ...string) ([]byte, error) {
 				if name == "ditto" {
 					createFakeAppBundle(t, filepath.Join(args[len(args)-1], "MyApp.app"), "v2-aborted")
@@ -523,9 +525,10 @@ func TestAppBundleApplier_HappyPathSequenceAndRollback(t *testing.T) {
 
 		// Next update restores the lone numeric .old backup before staging and then swaps.
 		recovered := &AppBundleApplier{
-			AppPath: appPath,
-			TeamID:  "TEAM998877",
-			pidFn:   func() int { return 3333 },
+			AppPath:  appPath,
+			TeamID:   "TEAM998877",
+			LockPath: lockPath,
+			pidFn:    func() int { return 3333 },
 			runner: func(_ context.Context, name string, args ...string) ([]byte, error) {
 				if name == "ditto" {
 					createFakeAppBundle(t, filepath.Join(args[len(args)-1], "MyApp.app"), "v2-new")
@@ -637,6 +640,109 @@ func TestAppBundleApplier_HappyPathSequenceAndRollback(t *testing.T) {
 			t.Fatalf("Apply err = %v, want ErrUnsupportedPlatform", err)
 		}
 	})
+}
+
+func TestAppBundleApplier_RecoverSiblings(t *testing.T) {
+	t.Run("target missing with multiple backups errors and preserves every backup", func(t *testing.T) {
+		tmp := t.TempDir()
+		targetApp := filepath.Join(tmp, "MyApp.app")
+		backup1 := filepath.Join(tmp, ".MyApp.app.old.111")
+		backup2 := filepath.Join(tmp, ".MyApp.app.old.222")
+		createFakeAppBundle(t, backup1, "backup-1")
+		createFakeAppBundle(t, backup2, "backup-2")
+		staleNew := filepath.Join(tmp, ".MyApp.app.new.333")
+		staleExtract := filepath.Join(tmp, ".molt-app-extract-left")
+		for _, p := range []string{staleNew, staleExtract} {
+			if err := os.MkdirAll(p, 0o700); err != nil {
+				t.Fatalf("create stale sibling %s: %v", p, err)
+			}
+		}
+
+		a := &AppBundleApplier{}
+		err := a.recoverSiblings(tmp, targetApp)
+		if err == nil {
+			t.Fatal("expected error when target is missing with multiple backups")
+		}
+		for _, backup := range []string{backup1, backup2} {
+			if _, statErr := os.Lstat(backup); statErr != nil {
+				t.Fatalf("backup %s was not preserved: %v", backup, statErr)
+			}
+		}
+		if _, statErr := os.Lstat(targetApp); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("target %s unexpectedly exists (err=%v)", targetApp, statErr)
+		}
+	})
+
+	t.Run("target present still sweeps old new and extract siblings", func(t *testing.T) {
+		tmp := t.TempDir()
+		targetApp := filepath.Join(tmp, "MyApp.app")
+		createFakeAppBundle(t, targetApp, "live")
+		oldBackup := filepath.Join(tmp, ".MyApp.app.old.111")
+		createFakeAppBundle(t, oldBackup, "old")
+		staleNew := filepath.Join(tmp, ".MyApp.app.new.222")
+		staleExtract := filepath.Join(tmp, ".molt-app-extract-stale")
+		for _, p := range []string{staleNew, staleExtract} {
+			if err := os.MkdirAll(p, 0o700); err != nil {
+				t.Fatalf("create stale sibling %s: %v", p, err)
+			}
+		}
+
+		a := &AppBundleApplier{}
+		if err := a.recoverSiblings(tmp, targetApp); err != nil {
+			t.Fatalf("recoverSiblings: %v", err)
+		}
+		for _, leftover := range []string{oldBackup, staleNew, staleExtract} {
+			if _, statErr := os.Lstat(leftover); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("leftover %s still exists (err=%v)", leftover, statErr)
+			}
+		}
+		if got := readAppMarker(t, targetApp); got != "live" {
+			t.Fatalf("live .app marker = %q, want live", got)
+		}
+	})
+}
+
+func TestAppBundleApplier_SkipsSiblingRecoveryWithoutLock(t *testing.T) {
+	tmp := t.TempDir()
+	appPath := filepath.Join(tmp, "MyApp.app")
+	zipPath := filepath.Join(tmp, "MyApp-v2.zip")
+	if err := os.WriteFile(zipPath, []byte("zip"), 0o644); err != nil {
+		t.Fatalf("write zip: %v", err)
+	}
+	staleOld := filepath.Join(tmp, ".MyApp.app.old.111")
+	createFakeAppBundle(t, staleOld, "v1-backup")
+	staleNew := filepath.Join(tmp, ".MyApp.app.new.222")
+	staleExtract := filepath.Join(tmp, ".molt-app-extract-333")
+	for _, p := range []string{staleNew, staleExtract} {
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatalf("create stale sibling %s: %v", p, err)
+		}
+	}
+
+	a := &AppBundleApplier{
+		AppPath: appPath,
+		TeamID:  "TEAM998877",
+		pidFn:   func() int { return 4444 },
+		runner: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "ditto" {
+				createFakeAppBundle(t, filepath.Join(args[len(args)-1], "MyApp.app"), "v2-new")
+			}
+			return nil, nil
+		},
+	}
+	if err := a.Apply(t.Context(), StagedUpdate{FilePath: zipPath, Target: Target{ExecutablePath: appPath}}); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if got := readAppMarker(t, appPath); got != "v2-new" {
+		t.Fatalf("live .app marker = %q, want v2-new", got)
+	}
+	// Without LockPath no lock is held, so sibling recovery must not touch entries
+	// another updater could own.
+	for _, preserved := range []string{staleOld, staleNew, staleExtract} {
+		if _, err := os.Lstat(preserved); err != nil {
+			t.Fatalf("sibling %s should be preserved without lock: %v", preserved, err)
+		}
+	}
 }
 
 func TestAppBundleApplier_EndToEndWithUpdaterAndSharedLock(t *testing.T) {

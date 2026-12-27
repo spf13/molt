@@ -173,7 +173,9 @@ func (a *AppBundleApplier) pid() int {
 
 // recoverSiblings cleans up staging, extraction, and backup siblings left by a
 // crashed update. If targetApp is missing and exactly one .<app>.old.* backup
-// remains, that backup is restored to targetApp before any staging begins.
+// remains, that backup is restored to targetApp before any staging begins. If
+// targetApp is missing and several backups exist, it returns an error and
+// preserves every backup instead of guessing which one is current.
 // Callers hold the update lock, so no other molt updater owns these siblings.
 func (a *AppBundleApplier) recoverSiblings(parentDir, targetApp string) error {
 	appBase := filepath.Base(targetApp)
@@ -183,24 +185,34 @@ func (a *AppBundleApplier) recoverSiblings(parentDir, targetApp string) error {
 	if err != nil {
 		return fmt.Errorf("scanning %s for stale update siblings: %w", parentDir, err)
 	}
-	if _, statErr := os.Lstat(targetApp); errors.Is(statErr, os.ErrNotExist) {
+	_, statErr := os.Lstat(targetApp)
+	targetMissing := errors.Is(statErr, os.ErrNotExist)
+	if statErr != nil && !targetMissing {
+		return fmt.Errorf("checking %s for recovery: %w", targetApp, statErr)
+	}
+	if targetMissing {
 		var backups []string
 		for _, entry := range entries {
 			if suffix, ok := strings.CutPrefix(entry.Name(), oldPrefix); ok && isAllDigits(suffix) {
 				backups = append(backups, filepath.Join(parentDir, entry.Name()))
 			}
 		}
-		if len(backups) == 1 {
+		switch len(backups) {
+		case 1:
 			if err := os.Rename(backups[0], targetApp); err != nil {
 				return fmt.Errorf("restoring previous app bundle %s: %w", backups[0], err)
 			}
+			targetMissing = false
+		case 0:
+		default:
+			return fmt.Errorf("recovering %s: %d backup bundles found (%s); refusing to restore or delete any", targetApp, len(backups), strings.Join(backups, ", "))
 		}
 	}
 	for _, entry := range entries {
 		name := entry.Name()
 		oldSuffix, isOld := strings.CutPrefix(name, oldPrefix)
 		newSuffix, isNew := strings.CutPrefix(name, newPrefix)
-		if (isOld && isAllDigits(oldSuffix)) || (isNew && isAllDigits(newSuffix)) || strings.HasPrefix(name, ".molt-app-extract-") {
+		if (isOld && !targetMissing && isAllDigits(oldSuffix)) || (isNew && isAllDigits(newSuffix)) || strings.HasPrefix(name, ".molt-app-extract-") {
 			_ = os.RemoveAll(filepath.Join(parentDir, name))
 		}
 	}
@@ -256,7 +268,8 @@ func (a *AppBundleApplier) Apply(ctx context.Context, staged StagedUpdate) error
 		return fmt.Errorf("%w: empty staged artifact path", ErrTargetNotFound)
 	}
 
-	if lockPath := strings.TrimSpace(a.LockPath); lockPath != "" && !hasHeldLock(ctx, lockPath) {
+	lockPath := strings.TrimSpace(a.LockPath)
+	if lockPath != "" && !hasHeldLock(ctx, lockPath) {
 		unlock, err := Lock(lockPath)
 		if err != nil {
 			return err
@@ -304,8 +317,12 @@ func (a *AppBundleApplier) Apply(ctx context.Context, staged StagedUpdate) error
 		}
 	}
 
-	if err := a.recoverSiblings(parentDir, targetApp); err != nil {
-		return err
+	// Sibling recovery deletes/restores entries another updater could own, so it
+	// is only safe while holding the cross-process update lock.
+	if lockPath != "" {
+		if err := a.recoverSiblings(parentDir, targetApp); err != nil {
+			return err
+		}
 	}
 
 	if _, err := os.Stat(staged.FilePath); err != nil {

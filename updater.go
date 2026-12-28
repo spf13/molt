@@ -82,6 +82,7 @@ type Updater struct {
 	goarch     string
 	binaryName string
 
+	bgMu       sync.Mutex
 	bgWG       sync.WaitGroup
 	refreshing atomic.Bool
 }
@@ -753,7 +754,11 @@ func (u *Updater) CheckCached(ctx context.Context) (*CheckResult, error) {
 	}
 
 	if stale && u.refreshing.CompareAndSwap(false, true) {
+		// Hold bgMu around Add so it can never run concurrently with Wait at a
+		// zero counter (sync.WaitGroup misuse panic under concurrent callers).
+		u.bgMu.Lock()
 		u.bgWG.Add(1)
+		u.bgMu.Unlock()
 		bgCtx := context.WithoutCancel(ctx)
 		go func() {
 			defer u.bgWG.Done()
@@ -789,5 +794,7 @@ func (u *Updater) CheckCached(ctx context.Context) (*CheckResult, error) {
 
 // Wait blocks until any in-flight background cache refresh launched by CheckCached completes.
 func (u *Updater) Wait() {
+	u.bgMu.Lock()
+	defer u.bgMu.Unlock()
 	u.bgWG.Wait()
 }

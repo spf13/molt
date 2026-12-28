@@ -512,14 +512,16 @@ func TestBinarySwapRollbackAndCleanupAndLock(t *testing.T) {
 		}
 	})
 
-	t.Run("CleanupOld removes stale .old.* backups while leaving .new.* untouched", func(t *testing.T) {
+	t.Run("CleanupOld removes stale .old.<pid> backups while leaving .new.* and unrelated .old.* files untouched", func(t *testing.T) {
 		dir := t.TempDir()
 		exe := filepath.Join(dir, "demo.exe")
 		stale1 := exe + ".old.123"
 		stale2 := exe + ".old.456"
 		activeStaging := exe + ".new.789"
+		userDotOld := exe + ".old.config"
+		userBackup := exe + ".old.2025-06-01"
 		keep := filepath.Join(dir, "other.txt")
-		for _, p := range []string{exe, stale1, stale2, activeStaging, keep} {
+		for _, p := range []string{exe, stale1, stale2, activeStaging, userDotOld, userBackup, keep} {
 			_ = os.WriteFile(p, []byte("x"), 0o644)
 		}
 		if err := CleanupOld(exe); err != nil {
@@ -530,7 +532,7 @@ func TestBinarySwapRollbackAndCleanupAndLock(t *testing.T) {
 				t.Fatalf("expected %s to be deleted", gone)
 			}
 		}
-		for _, present := range []string{exe, activeStaging, keep} {
+		for _, present := range []string{exe, activeStaging, userDotOld, userBackup, keep} {
 			if _, err := os.Stat(present); err != nil {
 				t.Fatalf("expected %s to remain untouched: %v", present, err)
 			}

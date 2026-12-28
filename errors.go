@@ -81,6 +81,10 @@ var (
 	// an App Translocation path and must be moved to /Applications before updating.
 	ErrAppTranslocated = errors.New("molt: application is running from App Translocation")
 
+	// ErrRelaunchFailed is returned after an update was applied successfully when
+	// relaunching the application failed; the new version is installed.
+	ErrRelaunchFailed = errors.New("molt: update applied but relaunch failed")
+
 	// ErrBusy is returned when an application reports active work via BusyCheck
 	// and refuses an in-place update.
 	ErrBusy = errors.New("molt: application is busy")

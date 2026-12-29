@@ -28,9 +28,11 @@ type Config struct {
 	// When set, a root-signed signing-keys.json is required and is the only
 	// authority for release signing keys; PublicKeys are ignored.
 	RootKeys []PublicKey
-	// RevokedKIDs are release key IDs this build refuses whatever the host
-	// serves. Only matters when RootKeys are set; PublicKeys-only apps revoke by
-	// removing the key from PublicKeys.
+	// RevokedKIDs are key IDs this build refuses whatever the host serves:
+	// Verify refuses any release signature whose kid is listed, with or without
+	// RootKeys set, and VerifySigningKeys refuses a key-list signature made by a
+	// listed root key. PublicKeys-only apps can also revoke by removing the key
+	// from PublicKeys.
 	RevokedKIDs []string
 	// InsecureSkipVerifySignature must be explicitly true to allow empty PublicKeys & RootKeys.
 	InsecureSkipVerifySignature bool

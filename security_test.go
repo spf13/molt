@@ -402,6 +402,21 @@ func TestRevokedKIDs(t *testing.T) {
 		}
 	})
 
+	t.Run("empty or padded RevokedKIDs rejected by New", func(t *testing.T) {
+		src, err := NewManifestSource(ManifestConfig{URL: "https://example.com/manifest.json"})
+		if err != nil {
+			t.Fatalf("NewManifestSource: %v", err)
+		}
+		for _, bad := range []string{"", " kid "} {
+			if _, err := New(Config{Source: src, InsecureSkipVerifySignature: true, RevokedKIDs: []string{bad}}); err == nil {
+				t.Fatalf("New accepted RevokedKIDs entry %q", bad)
+			}
+		}
+		if _, err := New(Config{Source: src, InsecureSkipVerifySignature: true, RevokedKIDs: []string{"ci-1", "ci-1"}}); err != nil {
+			t.Fatalf("New rejected valid RevokedKIDs: %v", err)
+		}
+	})
+
 	t.Run("existing v2 release signature still verifies without RootKeys", func(t *testing.T) {
 		v := &Verifier{PublicKeys: []PublicKey{{KID: "ci-1", Key: relPub}}}
 		kid, err := v.Verify("demo", ver, payload, sig, nil, nil)

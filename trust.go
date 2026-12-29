@@ -269,7 +269,8 @@ type Verifier struct {
 	// Verify refuses any release signature whose kid is listed, with or without
 	// RootKeys set, and VerifySigningKeys refuses a key-list signature made by a
 	// listed root key. PublicKeys-only apps can also revoke by removing the key
-	// from PublicKeys.
+	// from PublicKeys. Entries must not be empty or padded with spaces; New
+	// validates them, Verify does not.
 	RevokedKIDs []string
 	Now         func() time.Time
 }

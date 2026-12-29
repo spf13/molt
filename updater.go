@@ -32,7 +32,8 @@ type Config struct {
 	// Verify refuses any release signature whose kid is listed, with or without
 	// RootKeys set, and VerifySigningKeys refuses a key-list signature made by a
 	// listed root key. PublicKeys-only apps can also revoke by removing the key
-	// from PublicKeys.
+	// from PublicKeys. Entries must not be empty or padded with spaces; New
+	// validates them, Verify does not.
 	RevokedKIDs []string
 	// InsecureSkipVerifySignature must be explicitly true to allow empty PublicKeys & RootKeys.
 	InsecureSkipVerifySignature bool
@@ -100,6 +101,11 @@ func New(cfg Config) (*Updater, error) {
 		}
 		if strings.TrimSpace(cfg.AppName) == "" {
 			return nil, errors.New("molt: AppName is required when signature verification is on")
+		}
+	}
+	for _, kid := range cfg.RevokedKIDs {
+		if kid == "" || strings.TrimSpace(kid) != kid {
+			return nil, fmt.Errorf("molt: RevokedKIDs entry %q may not be empty or padded with spaces", kid)
 		}
 	}
 

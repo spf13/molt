@@ -28,6 +28,10 @@ type Config struct {
 	// When set, a root-signed signing-keys.json is required and is the only
 	// authority for release signing keys; PublicKeys are ignored.
 	RootKeys []PublicKey
+	// RevokedKIDs are release key IDs this build refuses whatever the host
+	// serves. Only matters when RootKeys are set; PublicKeys-only apps revoke by
+	// removing the key from PublicKeys.
+	RevokedKIDs []string
 	// InsecureSkipVerifySignature must be explicitly true to allow empty PublicKeys & RootKeys.
 	InsecureSkipVerifySignature bool
 
@@ -153,7 +157,7 @@ func New(cfg Config) (*Updater, error) {
 		current:    cur,
 		target:     target,
 		applier:    applier,
-		verifier:   &Verifier{PublicKeys: cfg.PublicKeys, RootKeys: cfg.RootKeys, Now: cfg.Now},
+		verifier:   &Verifier{PublicKeys: cfg.PublicKeys, RootKeys: cfg.RootKeys, RevokedKIDs: cfg.RevokedKIDs, Now: cfg.Now},
 		goos:       goos,
 		goarch:     goarch,
 		binaryName: binaryName,

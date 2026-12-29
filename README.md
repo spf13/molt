@@ -220,6 +220,11 @@ Limits to know about:
 - Prereleases can be offered to stable users.
 - `Check`, `Plan` and the update notice show data the host supplied; it is not
   verified until apply.
+- A revocation needs a release built with the revoked key ID in
+  `RevokedKIDs`; re-signing the key list alone does not stop a mirror replay.
+- Installs older than that release stay exposed until the key's latest
+  `not_after`.
+- Never reuse a key ID for a different key.
 
 ## Generic Manifest & Authenticated Sources
 

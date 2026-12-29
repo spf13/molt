@@ -265,7 +265,11 @@ func marshalSignature(kid string, sig []byte) ([]byte, error) {
 type Verifier struct {
 	PublicKeys []PublicKey
 	RootKeys   []PublicKey
-	Now        func() time.Time
+	// RevokedKIDs are release key IDs this build refuses whatever the host
+	// serves. Only matters when RootKeys are set; PublicKeys-only apps revoke by
+	// removing the key from PublicKeys.
+	RevokedKIDs []string
+	Now         func() time.Time
 }
 
 func (v *Verifier) now() time.Time {
@@ -314,6 +318,9 @@ func (v *Verifier) VerifySigningKeys(app string, docBytes, sigBytes []byte) (*Si
 	sig, rawSig, err := ParseSignature(sigBytes)
 	if err != nil {
 		return nil, err
+	}
+	if slices.Contains(v.RevokedKIDs, sig.KID) {
+		return nil, fmt.Errorf("%w: %q", ErrKeyRevoked, sig.KID)
 	}
 	rootKey, ok := lookupKey(v.RootKeys, sig.KID)
 	if !ok {
@@ -425,6 +432,9 @@ func (v *Verifier) Verify(app string, version Version, payload, sigBytes, signin
 	sig, rawSig, err := ParseSignature(sigBytes)
 	if err != nil {
 		return "", err
+	}
+	if slices.Contains(v.RevokedKIDs, sig.KID) {
+		return "", fmt.Errorf("%w: %q", ErrKeyRevoked, sig.KID)
 	}
 	msg := signedMessage(releaseDomain, payload, app, version.String())
 

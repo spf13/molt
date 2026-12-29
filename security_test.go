@@ -351,6 +351,66 @@ func TestKeyListChecks(t *testing.T) {
 	})
 }
 
+func TestRevokedKIDs(t *testing.T) {
+	rootPub, rootPriv := mustKeypair(t)
+	relPub, relPriv := mustKeypair(t)
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	doc := []byte(`{"v":2,"keys":[{"kid":"ci-1","pub":"` + EncodePublicKeyBase64(relPub) + `","not_before":"2026-01-01T00:00:00Z","not_after":"2027-01-01T00:00:00Z"}]}`)
+	keysSig := signKeyList(t, rootPriv, "root-1", "demo", doc)
+	payload := []byte("checksums\n")
+	sig := signRelease(t, relPriv, "ci-1", "demo", "v0.2.0", payload)
+	ver := testVer(t, "v0.2.0")
+	newVerifier := func(revoked ...string) *Verifier {
+		return &Verifier{
+			RootKeys:    []PublicKey{{KID: "root-1", Key: rootPub}},
+			RevokedKIDs: revoked,
+			Now:         func() time.Time { return now },
+		}
+	}
+
+	t.Run("root-signed list still allowing a revoked release key is refused", func(t *testing.T) {
+		if _, err := newVerifier("ci-1").Verify("demo", ver, payload, sig, doc, keysSig); !errors.Is(err, ErrKeyRevoked) {
+			t.Fatalf("err = %v, want ErrKeyRevoked", err)
+		}
+	})
+
+	t.Run("same list and release verify without RevokedKIDs", func(t *testing.T) {
+		kid, err := newVerifier().Verify("demo", ver, payload, sig, doc, keysSig)
+		if err != nil || kid != "ci-1" {
+			t.Fatalf("kid = %q, err = %v, want ci-1 and nil", kid, err)
+		}
+	})
+
+	t.Run("revoked root key refuses the key list signature", func(t *testing.T) {
+		if _, err := newVerifier("root-1").VerifySigningKeys("demo", doc, keysSig); !errors.Is(err, ErrKeyRevoked) {
+			t.Fatalf("VerifySigningKeys err = %v, want ErrKeyRevoked", err)
+		}
+		if _, err := newVerifier("root-1").Verify("demo", ver, payload, sig, doc, keysSig); !errors.Is(err, ErrKeyRevoked) {
+			t.Fatalf("Verify err = %v, want ErrKeyRevoked", err)
+		}
+	})
+
+	t.Run("missing key list or signature refused as ErrKeyUnknown", func(t *testing.T) {
+		for name, pair := range map[string][2][]byte{
+			"key list missing": {nil, keysSig},
+			"list sig missing": {doc, nil},
+			"both missing":     {nil, nil},
+		} {
+			if _, err := newVerifier("unrelated-kid").Verify("demo", ver, payload, sig, pair[0], pair[1]); !errors.Is(err, ErrKeyUnknown) {
+				t.Fatalf("%s: err = %v, want ErrKeyUnknown", name, err)
+			}
+		}
+	})
+
+	t.Run("existing v2 release signature still verifies without RootKeys", func(t *testing.T) {
+		v := &Verifier{PublicKeys: []PublicKey{{KID: "ci-1", Key: relPub}}}
+		kid, err := v.Verify("demo", ver, payload, sig, nil, nil)
+		if err != nil || kid != "ci-1" {
+			t.Fatalf("kid = %q, err = %v, want ci-1 and nil", kid, err)
+		}
+	})
+}
+
 // secUpdateServer serves a release over GitHub or a manifest for the updater tests.
 type secUpdateServer struct {
 	archiveName    string
@@ -532,6 +592,23 @@ func TestUpdaterRefusesUnboundReleases(t *testing.T) {
 		}
 		if _, err := u.Apply(t.Context()); !errors.Is(err, ErrChecksumMissing) {
 			t.Fatalf("err = %v, want ErrChecksumMissing", err)
+		}
+	})
+
+	t.Run("release key revoked in this build", func(t *testing.T) {
+		s, fx, _ := newServer(t)
+		s.keysDoc = []byte(`{"v":2,"keys":[{"kid":"` + fx.kid + `","pub":"` + EncodePublicKeyBase64(fx.pub) + `","not_before":"2026-01-01T00:00:00Z","not_after":"2027-01-01T00:00:00Z"}]}`)
+		s.keysSig, _ = SignSigningKeys(rootPriv, "root-1", "demo", s.keysDoc)
+		u, err := secUpdater(t, s, Config{
+			RootKeys:    []PublicKey{{KID: "root-1", Key: rootPub}},
+			RevokedKIDs: []string{fx.kid},
+			Now:         func() time.Time { return time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC) },
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if _, err := u.Apply(t.Context()); !errors.Is(err, ErrKeyRevoked) {
+			t.Fatalf("err = %v, want ErrKeyRevoked", err)
 		}
 	})
 

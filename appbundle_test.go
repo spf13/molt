@@ -412,7 +412,7 @@ func TestAppBundleApplier_HappyPathSequenceAndRollback(t *testing.T) {
 		wantCmds := []recordedCmd{
 			{name: "ditto", args: []string{"-x", "-k", zipPath, extractDirUsed}},
 			{name: "codesign", args: []string{"--verify", "--deep", "--strict", "--verbose=2", stagedApp}},
-			{name: "codesign", args: []string{"--verify", "-R", `anchor apple generic and certificate leaf[subject.OU] = "TEAM998877"`, stagedApp}},
+			{name: "codesign", args: []string{"--verify", "-R", `=anchor apple generic and certificate leaf[subject.OU] = "TEAM998877"`, stagedApp}},
 			{name: "spctl", args: []string{"--assess", "--type", "execute", stagedApp}},
 			{name: "open", args: []string{"-n", appPath}},
 		}

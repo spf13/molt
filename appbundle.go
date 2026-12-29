@@ -355,7 +355,7 @@ func (a *AppBundleApplier) verifyCodeSign(ctx context.Context, stagedApp string)
 		return fmt.Errorf("%w: codesign strict verify failed: %v (%s)", ErrCodeSignInvalid, err, strings.TrimSpace(string(out)))
 	}
 
-	req := fmt.Sprintf(`anchor apple generic and certificate leaf[subject.OU] = "%s"`, a.TeamID)
+	req := fmt.Sprintf(`=anchor apple generic and certificate leaf[subject.OU] = "%s"`, a.TeamID)
 	if out, err := a.run(ctx, "codesign", "--verify", "-R", req, stagedApp); err != nil {
 		return fmt.Errorf("%w: codesign TeamID %s verification failed: %v (%s)", ErrCodeSignInvalid, a.TeamID, err, strings.TrimSpace(string(out)))
 	}

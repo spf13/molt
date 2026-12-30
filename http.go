@@ -111,6 +111,32 @@ func cloneHTTPClient(base *http.Client, allowInsecureHTTP bool) *http.Client {
 	return &c
 }
 
+type idleTimeoutBody struct {
+	io.ReadCloser
+	timeout time.Duration
+}
+
+// withIdleTimeout bounds each Read of a response body: if a Read blocks longer
+// than timeout, the underlying body is closed to unblock it. The timer runs
+// only during a Read, so pauses between Reads do not consume the timeout.
+// Close MUST unblock any in-flight Read (net/http response bodies do), or the
+// timeout goroutine cannot interrupt a stalled Read.
+func withIdleTimeout(rc io.ReadCloser, timeout time.Duration) io.ReadCloser {
+	if timeout <= 0 {
+		timeout = defaultHTTPTimeout
+	}
+	return idleTimeoutBody{ReadCloser: rc, timeout: timeout}
+}
+
+func (b idleTimeoutBody) Read(p []byte) (int, error) {
+	t := time.AfterFunc(b.timeout, func() { _ = b.Close() })
+	n, err := b.ReadCloser.Read(p)
+	if !t.Stop() && err != nil {
+		err = fmt.Errorf("download stalled for %v: %w", b.timeout, err)
+	}
+	return n, err
+}
+
 func readBounded(r io.Reader, maxBytes int64) ([]byte, error) {
 	if maxBytes <= 0 {
 		maxBytes = defaultMaxMetadataSize
